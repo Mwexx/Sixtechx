@@ -246,7 +246,17 @@ async function logout(request, response) {
     return sendJSON(response, 200, { message: "Signed out." });
 }
 
-function authProviders(response) {
+async function authProviders(response) {
+    try {
+        await db.query("SELECT 1");
+        await db.query("SELECT user_id FROM users LIMIT 0");
+        await db.query("SELECT scope FROM auth_rate_limits LIMIT 0");
+    } catch (error) {
+        if (error.code === "ER_NO_SUCH_TABLE" || error.code === "ER_BAD_TABLE_ERROR") {
+            return sendJSON(response, 503, { error: "The database schema is not ready. Run npm run migrate against this database, then redeploy." });
+        }
+        return sendJSON(response, 503, { error: "The application cannot reach its database. Check the hosted database host, port, credentials, and TLS settings." });
+    }
     return sendJSON(response, 200, { googleEnabled: isGoogleConfigured(), passwordResetEnabled: isResetEmailConfigured() });
 }
 
@@ -760,7 +770,7 @@ async function handleRequest(request, response) {
             throw new HttpError(403, "Cross-origin requests are not allowed.");
         }
         if (!googleCallback && (isApiRequest || isStateChangingRequest) && request.headers["sec-fetch-site"] === "cross-site") throw new HttpError(403, "Cross-origin requests are not allowed.");
-        if (requestPath === "/api/auth/providers" && request.method === "GET") return authProviders(response);
+        if (requestPath === "/api/auth/providers" && request.method === "GET") return await authProviders(response);
         if (requestPath === "/api/auth/google" && request.method === "GET") return await startGoogleSignIn(request, response);
         if (requestPath === "/api/auth/google/callback" && request.method === "GET") return await finishGoogleSignIn(request, response, requestUrl);
         if (requestPath === "/api/auth/forgot-password" && request.method === "POST") return await requestPasswordReset(request, response);
@@ -798,6 +808,12 @@ async function handleRequest(request, response) {
         await serveStatic(response, requestPath);
     } catch (error) {
         console.error("Server error:", error.message);
+        if (["ER_NO_SUCH_TABLE", "ER_BAD_TABLE_ERROR"].includes(error.code)) {
+            return sendJSON(response, 503, { error: "The database schema is not ready. Run npm run migrate against this database, then redeploy." });
+        }
+        if (["ETIMEDOUT", "ECONNREFUSED", "ENOTFOUND", "ER_ACCESS_DENIED_ERROR", "ER_BAD_DB_ERROR", "PROTOCOL_CONNECTION_LOST"].includes(error.code)) {
+            return sendJSON(response, 503, { error: "The application cannot reach its database. Check the hosted database host, port, credentials, and TLS settings." });
+        }
         const status = error.status || (error.code === "ER_DUP_ENTRY" ? 409 : 500);
         sendJSON(response, status, { error: error.status ? error.message : error.code === "ER_DUP_ENTRY" ? "Product name already exists." : "Server error." });
     }

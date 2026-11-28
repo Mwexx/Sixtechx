@@ -72,9 +72,16 @@ async function api(path, options = {}) {
         if (error.name === "AbortError") throw new Error("The server took too long to respond. Please try again.");
         throw new Error("Unable to reach the server. Check that it is running and try again.");
     } finally { clearTimeout(timer); }
-    const data = await response.json().catch(() => ({}));
+    const responseText = await response.text();
+    let data = {};
+    try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
     if (!response.ok) {
-        const error = new Error(data.error || "Request failed.");
+        const fallback = response.status === 404
+            ? "The API route was not found. Check the Vercel project root and redeploy its api folder."
+            : response.status >= 500
+                ? "The API could not complete this request. Check the Vercel function logs and database settings."
+                : `Request failed (HTTP ${response.status}).`;
+        const error = new Error(data.error || fallback);
         error.status = response.status;
         throw error;
     }
@@ -961,8 +968,8 @@ async function initializeAuthProviders() {
         if (!providers.googleEnabled) notes.push("Google sign-in is not configured yet.");
         if (!providers.passwordResetEnabled) notes.push("Password reset email is not configured; contact the administrator for help.");
         el("authProviderNote").textContent = notes.join(" ");
-    } catch {
-        el("authProviderNote").textContent = "Sign-in services are temporarily unavailable.";
+    } catch (error) {
+        el("authProviderNote").textContent = error.message || "Sign-in services are temporarily unavailable.";
     }
 }
 

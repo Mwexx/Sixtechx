@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SixTechX Inventory Dashboard</title>
+    <meta name="theme-color" content="#172554">
+    <meta name="description" content="Manage inventory, sales, and reports with SixTechX Inventory.">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="SixTechX">
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+    <main class="auth-shell" id="authShell">
+        <section class="auth-card">
+            <div class="auth-brand"><h1>SixTechX</h1><p>Inventory management</p></div>
+            <div class="auth-grid">
+                <form id="loginForm" class="auth-form">
+                    <h2>Sign in</h2>
+                    <p>Access your inventory and reports.</p>
+                    <label class="field">Email
+                        <input name="email" type="email" autocomplete="username" maxlength="254" required>
+                    </label>
+                    <label class="field">Password
+                        <span class="password-input-wrap"><input name="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required><button type="button" class="password-toggle" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button></span>
+                    </label>
+                    <button type="submit" class="btn primary">Sign in</button>
+                    <button type="button" class="auth-link" id="showForgotPassword">Forgot password?</button>
+                </form>
+                <form id="registerForm" class="auth-form">
+                    <h2>Create an account</h2>
+                    <p>Use a password with at least 12 characters.</p>
+                    <label class="field">Your Name
+                        <input name="displayName" autocomplete="name" maxlength="120" required>
+                    </label>
+                    <label class="field">Email
+                        <input name="email" type="email" autocomplete="email" maxlength="254" required>
+                    </label>
+                    <label class="field">Password
+                        <span class="password-input-wrap"><input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required><button type="button" class="password-toggle" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button></span>
+                    </label>
+                    <button type="submit" class="btn primary">Create account</button>
+                </form>
+                <form id="forgotPasswordForm" class="auth-form hidden">
+                    <h2>Reset your password</h2>
+                    <p>Enter your email and we’ll send a one-time reset link if an account matches.</p>
+                    <label class="field">Email
+                        <input name="email" type="email" autocomplete="email" maxlength="254" required>
+                    </label>
+                    <button type="submit" class="btn primary">Send reset link</button>
+                    <button type="button" class="auth-link" id="backToSignIn">Back to sign in</button>
+                </form>
+                <form id="resetPasswordForm" class="auth-form hidden">
+                    <h2>Choose a new password</h2>
+                    <p>Use at least 12 characters. This reset link can only be used once.</p>
+                    <label class="field">New Password
+                        <span class="password-input-wrap"><input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required><button type="button" class="password-toggle" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button></span>
+                    </label>
+                    <label class="field">Confirm New Password
+                        <span class="password-input-wrap"><input name="confirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required><button type="button" class="password-toggle" data-password-toggle aria-label="Show password" aria-pressed="false">Show</button></span>
+                    </label>
+                    <button type="submit" class="btn primary">Reset password</button>
+                    <button type="button" class="auth-link" id="resetBackToSignIn">Back to sign in</button>
+                </form>
+            </div>
+            <button type="button" class="google-signin hidden" id="googleSignInButton"><span aria-hidden="true">G</span> Continue with Google</button>
+            <p class="auth-provider-note" id="authProviderNote"></p>
+            <p class="auth-message" id="authMessage" role="status" aria-live="polite"></p>
+        </section>
+    </main>
+
+    <div class="dashboard hidden" id="dashboardApp">
+        <aside class="sidebar">
+            <div class="logo">
+                <h2>SixTechX</h2>
+                <span>INVENTORY SYSTEM</span>
+            </div>
+            <nav>
+                <a href="#" class="active">Dashboard</a>
+                <a href="#products">Products</a>
+                <a href="#archived">Archived Products</a>
+                <a href="#sales">Sales History</a>
+                <a href="#analytics">Analytics</a>
+                <a href="#reports">Reports</a>
+                <a href="#settings">Business Settings</a>
+                <a href="#adminDashboard" id="adminNavLink" class="hidden">Admin</a>
+            </nav>
+            <div class="sidebar-footer">
+                <p>SixTechX Solutions</p>
+                <small>Inventory Management</small>
+            </div>
+        </aside>
+
+        <main class="main-content">
+            <header class="topbar">
+                <div>
+                    <h1>Dashboard Overview</h1>
+                    <p>Welcome to <span id="businessNameLabel">SixTechX Solutions</span></p>
+                </div>
+                <div class="user-profile">
+                    <div class="avatar">SX</div>
+                    <div class="account-badge"><span id="currentUserName">Account</span><small id="currentUserRole">User</small></div>
+                    <button class="btn small" type="button" id="logoutButton">Sign out</button>
+                </div>
+            </header>
+
+            <form class="product-search-bar" id="productSearchForm" role="search">
+                <label class="sr-only" for="productSearchInput">Search products</label>
+                <input type="search" id="productSearchInput" placeholder="Search products by name, category, or ID" autocomplete="off" aria-controls="activeProductTable archivedProductTable">
+                <button class="btn primary" type="submit">View results</button>
+                <button class="btn" type="button" id="clearProductSearch">Clear</button>
+                <p class="product-search-summary" id="productSearchSummary" role="status" aria-live="polite"></p>
+            </form>
+
+            <!-- Statistics -->
+            <section class="stats-grid">
+                <div class="stat-card">
+                    <span>Total Products</span>
+                    <h2 id="totalProducts">0</h2>
+                    <p>Active products</p>
+                </div>
+                <div class="stat-card">
+                    <span>Available Stock</span>
+                    <h2 id="totalStock">0</h2>
+                    <p>Units in inventory</p>
+                </div>
+                <div class="stat-card">
+                    <span>Total Revenue</span>
+                    <h2 id="totalRevenue">KSh 0</h2>
+                    <p>Recorded sales revenue</p>
+                </div>
+                <div class="stat-card">
+                    <span>Gross Profit</span>
+                    <h2 id="totalProfit">KSh 0</h2>
+                    <p>Profit from known sales</p>
+                </div>
+            </section>
+
+            <!-- Quick Add Product -->
+            <section class="panel" id="add-product">
+                <div class="panel-head">
+                    <div>
+                        <h3>Quick Add Product</h3>
+                        <p>Register a product with its cost price and selling price</p>
+                    </div>
+                </div>
+                <form id="quickAddForm" class="form-grid">
+                    <label class="field">Product Name
+                        <input name="name" placeholder="e.g. Face Serum" required>
+                    </label>
+                    <label class="field">Category
+                        <input name="category" placeholder="e.g. Skincare">
+                    </label>
+                    <label class="field">Stock (units)
+                        <input name="stock" type="number" min="0" value="0" required>
+                    </label>
+                    <label class="field">Low Stock Alert At
+                        <input name="lowStockThreshold" type="number" min="0" value="5">
+                    </label>
+                    <label class="field">Cost Price <span data-currency-code>KES</span>
+                        <input name="costPrice" type="number" min="0" step="0.01" placeholder="e.g. 150" required>
+                    </label>
+                    <label class="field">Selling Price <span data-currency-code>KES</span>
+                        <input name="price" type="number" min="0.01" step="0.01" placeholder="e.g. 200" required>
+                    </label>
+                    <button type="submit" class="btn primary">＋ Add Product</button>
+                </form>
+            </section>
+
+            <!-- Analytics -->
+            <section class="content-grid" id="analytics">
+                <div class="panel">
+                    <h3>Sales Overview</h3>
+                    <p>Revenue and sales performance</p>
+                    <div id="salesOverview">Loading…</div>
+                </div>
+                <div class="panel">
+                    <h3>Low Stock Alerts</h3>
+                    <p>Products requiring attention</p>
+                    <div id="lowStock">Loading…</div>
+                </div>
+            </section>
+
+            <!-- Charts -->
+            <section class="panel">
+                <div class="panel-head">
+                    <div>
+                        <h3>Interactive Sales Charts</h3>
+                        <p>Hover bars and points for values · click legend items to show/hide series</p>
+                    </div>
+                    <button class="btn" id="refreshCharts">⟳ Refresh</button>
+                </div>
+                <div class="chart-grid">
+                    <div class="chart-box">
+                        <h4>Revenue &amp; Profit Trend (per day)</h4>
+                        <div class="chart-canvas"><canvas id="revenueChart"></canvas></div>
+                    </div>
+                    <div class="chart-box">
+                        <h4>Units Sold per Product</h4>
+                        <div class="chart-canvas"><canvas id="unitsChart"></canvas></div>
+                    </div>
+                    <div class="chart-box">
+                        <h4>Current Stock Levels</h4>
+                        <div class="chart-canvas"><canvas id="stockChart"></canvas></div>
+                    </div>
+                    <div class="chart-box">
+                        <h4>Revenue per Product</h4>
+                        <div class="chart-canvas"><canvas id="revenueProductChart"></canvas></div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Active Products -->
+            <section class="panel table-panel" id="products">
+                <div class="panel-head">
+                    <div>
+                        <h3>Active Inventory Products</h3>
+                        <p>Manage stock, prices, margins and sales</p>
+                    </div>
+                    <button class="btn primary" id="openAddModal">＋ Add Product</button>
+                </div>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Product</th>
+                                <th>Category</th>
+                                <th>Selling Price</th>
+                                <th>Cost Price</th>
+                                <th>Margin</th>
+                                <th>Stock</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="activeProductTable">
+                            <tr><td colspan="8">Loading products...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- Archived Products -->
+            <section class="panel table-panel" id="archived">
+                <div class="panel-head">
+                    <div>
+                        <h3>Archived Products</h3>
+                        <p>Products no longer actively sold, but kept for historical records</p>
+                    </div>
+                </div>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Product</th>
+                                <th>Category</th>
+                                <th>Selling Price</th>
+                                <th>Remaining Stock</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="archivedProductTable">
+                            <tr><td colspan="5">No archived products.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- Sales History -->
+            <section class="panel table-panel" id="sales">
+                <h3>Recent Sales</h3>
+                <p>Latest recorded transactions</p>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Product</th>
+                                <th>Quantity</th>
+                                <th>Revenue</th>
+                                <th>Gross Profit</th>
+                                <th>Date</th>
+                            </tr>
+                        </thead>
+                        <tbody id="salesTable">
+                            <tr><td colspan="5">Loading sales...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel" id="reports">
+                <div class="panel-head">
+                    <div>
+                        <h3>Reports</h3>
+                        <p>Choose a date range, review the totals, then export or print to PDF.</p>
+                    </div>
+                    <div class="report-actions">
+                        <button class="btn" type="button" id="exportExcel">Export Excel</button>
+                        <button class="btn primary" type="button" id="exportPdf">Export PDF</button>
+                    </div>
+                </div>
+                <form id="reportFilter" class="filter-row">
+                    <label class="field">From <input type="date" name="from"></label>
+                    <label class="field">To <input type="date" name="to"></label>
+                    <button type="submit" class="btn primary">Apply dates</button>
+                    <button type="button" class="btn" id="clearReportFilter">All dates</button>
+                </form>
+                <div class="report-summary" id="reportSummary" aria-live="polite"></div>
+            </section>
+
+            <section class="panel" id="settings">
+                <div class="panel-head">
+                    <div>
+                        <h3>Business Settings</h3>
+                        <p>Set the business name, currency display and default stock alert.</p>
+                    </div>
+                </div>
+                <form id="settingsForm" class="form-grid settings-grid">
+                    <label class="field">Business Name
+                        <input name="businessName" maxlength="120" required>
+                    </label>
+                    <label class="field">Currency Code
+                        <input name="currencyCode" maxlength="3" pattern="[A-Za-z]{3}" placeholder="KES" required>
+                    </label>
+                    <label class="field">Number Format
+                        <select name="locale">
+                            <option value="en-KE">Kenya (en-KE)</option>
+                            <option value="en-GB">United Kingdom (en-GB)</option>
+                            <option value="en-US">United States (en-US)</option>
+                        </select>
+                    </label>
+                    <label class="field">Default Low Stock Alert
+                        <input name="defaultLowStockThreshold" type="number" min="0" step="1" required>
+                    </label>
+                    <button class="btn primary" type="submit">Save Settings</button>
+                </form>
+            </section>
+
+            <section class="panel hidden" id="adminDashboard">
+                <div class="panel-head">
+                    <div>
+                        <h3>Administrator Dashboard</h3>
+                        <p>Search, review, and manage account access.</p>
+                    </div>
+                    <div id="adminUserStats" class="admin-stats"></div>
+                </div>
+                <form id="adminSearchForm" class="filter-row">
+                    <label class="field">Find a user
+                        <input name="search" type="search" maxlength="100" placeholder="Name or email">
+                    </label>
+                    <button class="btn primary" type="submit">Search</button>
+                    <button class="btn" id="clearAdminSearch" type="button">Clear</button>
+                </form>
+                <div class="table-container">
+                    <table>
+                        <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Joined</th><th>Actions</th></tr></thead>
+                        <tbody id="adminUsersTable"><tr><td colspan="6">Sign in as an administrator to manage accounts.</td></tr></tbody>
+                    </table>
+                </div>
+                <div class="pagination">
+                    <button class="btn" type="button" id="adminPrevious">Previous</button>
+                    <span id="adminPageLabel">Page 1</span>
+                    <button class="btn" type="button" id="adminNext">Next</button>
+                </div>
+            </section>
+
+            <footer>© 2026 <span id="businessNameFooter">SixTechX Solutions</span>. All rights reserved.</footer>
+        </main>
+    </div>
+
+    <!-- Add / Edit Modal -->
+    <div class="modal-overlay hidden" id="productModal">
+        <div class="modal">
+            <h3 id="modalTitle">Add Product</h3>
+            <p>Cost price and selling price are required for accurate profit tracking.</p>
+            <form id="productForm" class="modal-form">
+                <label class="field">Product Name
+                    <input name="name" required>
+                </label>
+                <label class="field">Category
+                    <input name="category" placeholder="e.g. Skincare">
+                </label>
+                <div class="form-row">
+                    <label class="field">Stock (units)
+                        <input name="stock" type="number" min="0" value="0" required>
+                    </label>
+                    <label class="field">Low Stock Alert At
+                        <input name="lowStockThreshold" type="number" min="0" value="5">
+                    </label>
+                </div>
+                <div class="form-row">
+                    <label class="field">Cost Price <span data-currency-code>KES</span>
+                        <input name="costPrice" type="number" min="0" step="0.01" required>
+                    </label>
+                    <label class="field">Selling Price <span data-currency-code>KES</span>
+                        <input name="price" type="number" min="0.01" step="0.01" required>
+                    </label>
+                </div>
+                <p class="margin-preview" id="marginPreview">Profit per unit: —</p>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="cancelModal">Cancel</button>
+                    <button type="submit" class="btn primary">Save Product</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Sell Modal -->
+    <div class="modal-overlay hidden" id="sellModal">
+        <div class="modal">
+            <h3>Sell Product</h3>
+            <p id="sellModalInfo">Product info</p>
+            <form id="sellForm" class="modal-form">
+                <label class="field">Quantity to Sell
+                    <input name="quantity" type="number" min="1" value="1" required>
+                </label>
+                <p class="margin-preview" id="sellRevenuePreview">Estimated Revenue: —</p>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="cancelSellModal">Cancel</button>
+                    <button type="submit" class="btn primary">Confirm Sale</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Add Stock Modal -->
+    <div class="modal-overlay hidden" id="restockModal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="restockModalTitle">
+            <h3 id="restockModalTitle">Add Stock</h3>
+            <p id="restockModalInfo">Product info</p>
+            <form id="restockForm" class="modal-form">
+                <label class="field">New units received
+                    <input name="quantity" type="number" min="1" max="2147483647" step="1" inputmode="numeric" placeholder="Enter quantity to add" required>
+                </label>
+                <p class="margin-preview" id="restockPreview">Current stock: —</p>
+                <div class="modal-actions">
+                    <button type="button" class="btn" id="cancelRestockModal">Cancel</button>
+                    <button type="submit" class="btn primary">Add to stock</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <section class="print-only" id="printReport"></section>
+    <button type="button" class="install-app-button hidden" id="installAppButton">Install SixTechX</button>
+    <script src="script.js"></script>
+</body>
+</html>

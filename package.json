@@ -1,0 +1,19 @@
+{
+  "name": "sixtechx-inventory",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SixTechX inventory management dashboard",
+  "scripts": {
+    "start": "node backend/server.js",
+    "migrate": "node backend/database/migrate.js",
+    "admin:create": "node backend/database/create-admin.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "google-auth-library": "^11.3.4",
+    "mysql2": "^3.24.6",
+    "nodemailer": "^10.6.1"
+  }
+}

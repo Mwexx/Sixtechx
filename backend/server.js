@@ -255,6 +255,7 @@ async function authProviders(response) {
         if (error.code === "ER_NO_SUCH_TABLE" || error.code === "ER_BAD_TABLE_ERROR") {
             return sendJSON(response, 503, { error: "The database schema is not ready. Run npm run migrate against this database, then redeploy." });
         }
+        console.error("Database provider check failed:", error.code || error.name || "unknown error");
         return sendJSON(response, 503, { error: "The application cannot reach its database. Check the hosted database host, port, credentials, and TLS settings." });
     }
     return sendJSON(response, 200, { googleEnabled: isGoogleConfigured(), passwordResetEnabled: isResetEmailConfigured() });

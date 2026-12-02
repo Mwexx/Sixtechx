@@ -1,9 +1,7 @@
-const mysql = require("mysql2/promise");
+const { Pool } = require("pg");
 const fs = require("node:fs");
 const path = require("node:path");
 
-// Keep local credentials out of source control. Process environment variables
-// take precedence over the optional project-root .env file.
 const envPath = path.join(__dirname, "..", "..", ".env");
 if (fs.existsSync(envPath)) {
     for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
@@ -14,30 +12,24 @@ if (fs.existsSync(envPath)) {
     }
 }
 
-if (!process.env.SIXTECHX_DB_USER || !process.env.SIXTECHX_DB_PASSWORD) {
-    throw new Error("Set SIXTECHX_DB_USER and SIXTECHX_DB_PASSWORD in .env or the process environment.");
+if (!process.env.DATABASE_URL) {
+    throw new Error("Set DATABASE_URL to your PostgreSQL connection string in .env or the process environment.");
 }
 
-const pool = mysql.createPool({
-    host: process.env.SIXTECHX_DB_HOST || "localhost",
-    port: Number(process.env.SIXTECHX_DB_PORT || 3306),
-    user: process.env.SIXTECHX_DB_USER,
-    password: process.env.SIXTECHX_DB_PASSWORD,
-    database: process.env.SIXTECHX_DB_NAME || "sixtechx_inventory",
-    waitForConnections: true,
-    connectionLimit: Math.min(10, Math.max(1, Number(process.env.SIXTECHX_DB_POOL_SIZE) || 5)),
-    maxIdle: 1,
-    idleTimeout: 30000,
-    queueLimit: 100,
-    decimalNumbers: true,
-    dateStrings: false,
-    ...(process.env.NODE_ENV === "production" || String(process.env.SIXTECHX_DB_TLS).toLowerCase() === "true" ? {
-        ssl: {
-            minVersion: "TLSv1.2",
-            rejectUnauthorized: true,
-            ...(process.env.SIXTECHX_DB_SSL_CA ? { ca: process.env.SIXTECHX_DB_SSL_CA.replace(/\\n/g, "\n") } : {})
-        }
-    } : {})
-});
+const databaseUrl = new URL(process.env.DATABASE_URL);
+if (!["postgres:", "postgresql:"].includes(databaseUrl.protocol)) {
+    throw new Error("DATABASE_URL must use the postgres:// or postgresql:// protocol.");
+}
+for (const parameter of ["sslmode", "ssl", "sslrootcert", "sslcert", "sslkey", "uselibpqcompat"]) {
+    databaseUrl.searchParams.delete(parameter);
+}
 
-module.exports = pool;
+module.exports = new Pool({
+    connectionString: databaseUrl.toString(),
+    ssl: String(process.env.DATABASE_SSL).toLowerCase() === "false" && process.env.NODE_ENV !== "production"
+        ? false
+        : { rejectUnauthorized: true },
+    max: Math.max(1, Number(process.env.PG_POOL_SIZE) || (process.env.VERCEL === "1" ? 1 : 5)),
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
+});

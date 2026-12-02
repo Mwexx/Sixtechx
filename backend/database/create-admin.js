@@ -46,35 +46,40 @@ async function main() {
     const confirmation = await readHidden("Confirm admin password: ");
     if (password !== confirmation) throw new Error("Passwords did not match.");
     const passwordHash = await hashPassword(password);
-    const connection = await db.getConnection();
+    const connection = await db.connect();
     try {
-        await connection.beginTransaction();
-        const [[existing]] = await connection.execute("SELECT user_id, display_name FROM users WHERE email = ? FOR UPDATE", [email]);
+        await connection.query("BEGIN");
+        const existingResult = await connection.query("SELECT user_id, display_name FROM users WHERE email = $1 FOR UPDATE", [email]);
+        const existing = existingResult.rows[0];
         let userId;
         if (existing) {
             userId = existing.user_id;
-            await connection.execute("UPDATE users SET password_hash = ?, role = 'admin', status = 'active' WHERE user_id = ?", [passwordHash, userId]);
+            await connection.query("UPDATE users SET password_hash = $1, role = 'admin', status = 'active' WHERE user_id = $2", [passwordHash, userId]);
         } else {
-            const [created] = await connection.execute("INSERT INTO users (email, display_name, password_hash, role, status) VALUES (?, 'SixTechX Administrator', ?, 'admin', 'active')", [email, passwordHash]);
-            userId = created.insertId;
+            const created = await connection.query(
+                "INSERT INTO users (email, display_name, password_hash, role, status) VALUES ($1, 'SixTechX Administrator', $2, 'admin', 'active') RETURNING user_id",
+                [email, passwordHash]
+            );
+            userId = created.rows[0].user_id;
         }
 
-        await connection.execute(
-            `INSERT IGNORE INTO user_settings (user_id, business_name, currency_code, locale, default_low_stock_threshold)
-             SELECT ?, business_name, currency_code, locale, default_low_stock_threshold FROM app_settings WHERE setting_id = 1`, [userId]
+        await connection.query(
+            `INSERT INTO user_settings (user_id, business_name, currency_code, locale, default_low_stock_threshold)
+             SELECT $1, business_name, currency_code, locale, default_low_stock_threshold FROM app_settings WHERE setting_id = 1
+             ON CONFLICT (user_id) DO NOTHING`, [userId]
         );
-        await connection.execute("INSERT IGNORE INTO user_settings (user_id, business_name) VALUES (?, 'SixTechX Solutions')", [userId]);
+        await connection.query("INSERT INTO user_settings (user_id, business_name) VALUES ($1, 'SixTechX Solutions') ON CONFLICT (user_id) DO NOTHING", [userId]);
         const claimed = {};
         for (const table of ["categories", "products", "sales", "inventory_transactions"]) {
-            const [result] = await connection.execute(`UPDATE \`${table}\` SET user_id = ? WHERE user_id IS NULL`, [userId]);
-            claimed[table] = result.affectedRows;
+            const result = await connection.query(`UPDATE ${table} SET user_id = $1 WHERE user_id IS NULL`, [userId]);
+            claimed[table] = result.rowCount;
         }
-        await connection.execute("DELETE FROM user_sessions WHERE user_id = ?", [userId]);
-        await connection.commit();
+        await connection.query("DELETE FROM user_sessions WHERE user_id = $1", [userId]);
+        await connection.query("COMMIT");
         console.log(`Administrator account ready for ${email}. Sign in with the password you just set.`);
         console.log(`Assigned legacy records: ${claimed.products} products, ${claimed.sales} sales.`);
     } catch (error) {
-        try { await connection.rollback(); } catch {}
+        try { await connection.query("ROLLBACK"); } catch {}
         throw error;
     } finally {
         connection.release();

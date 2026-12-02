@@ -11,10 +11,10 @@ try {
 
 module.exports = (request, response) => {
     if (initializationError) {
-        const missingDatabaseCredentials = String(initializationError.message || "").includes("Set SIXTECHX_DB_USER and SIXTECHX_DB_PASSWORD");
+        const missingDatabaseCredentials = String(initializationError.message || "").includes("Set DATABASE_URL");
         response.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         response.end(JSON.stringify({ error: missingDatabaseCredentials
-            ? "Database credentials are missing from the deployment. Add the SIXTECHX_DB_HOST, SIXTECHX_DB_PORT, SIXTECHX_DB_USER, SIXTECHX_DB_PASSWORD, and SIXTECHX_DB_NAME variables in Vercel."
+            ? "The PostgreSQL connection string is missing from the deployment. Add DATABASE_URL in Vercel."
             : "The backend could not start. Check the Vercel Function runtime logs." }));
         return;
     }

@@ -935,7 +935,7 @@ async function loadAdminUsers(page = adminPage) {
             const row = document.createElement("tr");
             [account.displayName, account.email, account.role === "admin" ? "Administrator" : "User", account.status, new Date(account.createdAt).toLocaleDateString(settings.locale)].forEach(value => row.appendChild(createCell(value)));
             const actions = document.createElement("td"); actions.className = "actions";
-            const self = Number(account.id) === Number(currentUser.id);
+            const self = String(account.id) === String(currentUser.id);
             const roleButton = button(account.role === "admin" ? "Remove admin" : "Make admin", "btn small", () => changeAccount(account.id, { role: account.role === "admin" ? "user" : "admin" }));
             roleButton.disabled = self;
             const statusButton = button(account.status === "active" ? "Disable" : "Enable", `btn small ${account.status === "active" ? "danger" : "success"}`, () => changeAccount(account.id, { status: account.status === "active" ? "disabled" : "active" }));

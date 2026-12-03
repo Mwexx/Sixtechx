@@ -3,6 +3,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { promisify } = require("node:util");
+const { ObjectId } = require("mongodb");
 const nodemailer = require("nodemailer");
 const { OAuth2Client } = require("google-auth-library");
 const db = require("./config/database");
@@ -11,11 +12,19 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "127.0.0.1";
 const SESSION_COOKIE = "sixtechx_session";
 const SESSION_DAYS = 7;
+const MAX_PRODUCT_PRICE = 99999999.99;
+const MAX_SALE_AMOUNT = 9999999999.99;
+const MAX_INTEGER = 2147483647;
 const scrypt = promisify(crypto.scrypt);
 const dummyPasswordHash = `scrypt$16384$8$1$${"00".repeat(16)}$${"00".repeat(64)}`;
 const projectDirectory = path.join(__dirname, "..");
 const publicDirectory = path.join(projectDirectory, "frontend");
-let lastRateLimitCleanup = 0;
+const defaultSettings = {
+    businessName: "SixTechX Solutions",
+    currencyCode: "KES",
+    locale: "en-KE",
+    defaultLowStockThreshold: 5
+};
 const mimeTypes = {
     ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
@@ -32,7 +41,7 @@ class HttpError extends Error {
 }
 
 function safeUser(user) {
-    return { id: Number(user.user_id), email: user.email, displayName: user.display_name, role: user.role };
+    return { id: user._id.toString(), email: user.email, displayName: user.displayName, role: user.role };
 }
 
 function clientIp(request) {
@@ -44,48 +53,41 @@ function clientIp(request) {
 }
 
 async function allowAuthAttempt(request, scope, limit, windowMs) {
-    const now = Date.now();
-    const windowSeconds = Math.ceil(windowMs / 1000);
-    const ipHash = crypto.createHmac("sha256", process.env.RATE_LIMIT_HASH_SECRET || process.env.DATABASE_URL)
+    const ipHash = crypto.createHmac("sha256", process.env.RATE_LIMIT_HASH_SECRET || process.env.MONGODB_URI)
         .update(clientIp(request)).digest("hex");
-    const connection = await db.connect();
-    let allowed = false;
+    const resetWindow = {
+        $or: [
+            { $eq: [{ $type: "$windowStartedAt" }, "missing"] },
+            { $lte: ["$expiresAt", "$$NOW"] }
+        ]
+    };
+    const collection = db.database.collection("authRateLimits");
+    const update = [{
+            $set: {
+                scope,
+                keyHash: ipHash,
+                attempts: { $cond: [resetWindow, 1, { $add: ["$attempts", 1] }] },
+                windowStartedAt: { $cond: [resetWindow, "$$NOW", "$windowStartedAt"] },
+                expiresAt: { $cond: [resetWindow, { $add: ["$$NOW", windowMs] }, "$expiresAt"] }
+            }
+        }];
+    let record;
     try {
-        await connection.query("BEGIN");
-        await connection.query(
-            `INSERT INTO auth_rate_limits (scope, key_hash, attempts, window_started_at, expires_at)
-             VALUES ($1, $2, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + ($3 * INTERVAL '1 second'))
-             ON CONFLICT (scope, key_hash) DO NOTHING`,
-            [scope, ipHash, windowSeconds]
+        record = await collection.findOneAndUpdate(
+            { scope, keyHash: ipHash },
+            update,
+            { upsert: true, returnDocument: "after" }
         );
-        const recordResult = await connection.query(
-            `SELECT attempts, window_started_at <= CURRENT_TIMESTAMP - ($1 * INTERVAL '1 second') AS expired
-             FROM auth_rate_limits WHERE scope = $2 AND key_hash = $3 FOR UPDATE`,
-            [windowSeconds, scope, ipHash]
-        );
-        const record = recordResult.rows[0];
-        if (record.expired) {
-            await connection.query(
-                `UPDATE auth_rate_limits SET attempts = 1, window_started_at = CURRENT_TIMESTAMP,
-                 expires_at = CURRENT_TIMESTAMP + ($1 * INTERVAL '1 second') WHERE scope = $2 AND key_hash = $3`,
-                [windowSeconds, scope, ipHash]
-            );
-            allowed = true;
-        } else if (Number(record.attempts) < limit) {
-            await connection.query("UPDATE auth_rate_limits SET attempts = attempts + 1 WHERE scope = $1 AND key_hash = $2", [scope, ipHash]);
-            allowed = true;
-        }
-        await connection.query("COMMIT");
     } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw error;
-    } finally { connection.release(); }
-
-    if (now - lastRateLimitCleanup > 30 * 60 * 1000) {
-        lastRateLimitCleanup = now;
-        db.query("DELETE FROM auth_rate_limits WHERE expires_at <= CURRENT_TIMESTAMP").catch(error => console.error("Rate limit cleanup failed.", error.code || "database error"));
+        if (error.code !== 11000) throw error;
+        record = await collection.findOneAndUpdate(
+            { scope, keyHash: ipHash },
+            update,
+            { returnDocument: "after" }
+        );
     }
-    return allowed;
+    if (!record) throw new Error("Could not update the authentication rate limit.");
+    return record.attempts <= limit;
 }
 
 function normalizeEmail(value) {
@@ -188,7 +190,12 @@ function sendPasswordResetEmail(address, link) {
 async function createSession(request, response, userId) {
     const token = crypto.randomBytes(32).toString("base64url");
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-    await db.query("INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, CURRENT_TIMESTAMP + ($3 * INTERVAL '1 day'))", [tokenHash, userId, SESSION_DAYS]);
+    await db.database.collection("userSessions").insertOne({
+        _id: tokenHash,
+        userId,
+        createdAt: new Date(),
+        expiresAt: new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000)
+    });
     setSessionCookie(request, response, token);
 }
 
@@ -196,12 +203,13 @@ async function authenticatedUser(request) {
     const token = cookieValue(request, SESSION_COOKIE);
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-    const result = await db.query(
-        `SELECT u.user_id, u.email, u.display_name, u.role FROM user_sessions s
-         JOIN users u ON u.user_id = s.user_id
-         WHERE s.token_hash = $1 AND s.expires_at > CURRENT_TIMESTAMP AND u.status = 'active'`, [tokenHash]
-    );
-    const user = result.rows[0];
+    const database = db.database;
+    const session = await database.collection("userSessions").findOne({ _id: tokenHash, expiresAt: { $gt: new Date() } });
+    if (!session) return null;
+    const user = await database.collection("users").findOne({
+        _id: session.userId,
+        status: "active"
+    }, { projection: { email: 1, displayName: 1, role: 1 } });
     return user || null;
 }
 
@@ -212,26 +220,31 @@ async function register(request, response) {
     const displayName = String(body.displayName || "").trim();
     if (!displayName || displayName.length > 120) return sendJSON(response, 400, { error: "Name must be between 1 and 120 characters." });
     const passwordHash = await hashPassword(body.password);
-    const connection = await db.connect();
     try {
-        await connection.query("BEGIN");
-        const result = await connection.query(
-            "INSERT INTO users (email, display_name, password_hash) VALUES ($1, $2, $3) RETURNING user_id",
-            [email, displayName, passwordHash]
-        );
-        const userId = result.rows[0].user_id;
-        const businessName = `${displayName}'s business`.slice(0, 120);
-        await connection.query("INSERT INTO user_settings (user_id, business_name) VALUES ($1, $2)", [userId, businessName]);
-        await connection.query("COMMIT");
+        const now = new Date();
+        const user = {
+            _id: new ObjectId(),
+            email,
+            displayName,
+            passwordHash,
+            role: "user",
+            status: "active",
+            createdAt: now,
+            lastLoginAt: null,
+            settings: {
+                ...defaultSettings,
+                businessName: `${displayName}'s business`.slice(0, 120),
+                updatedAt: now
+            }
+        };
+        await db.withTransaction(session => db.database.collection("users").insertOne(user, { session }));
+        const userId = user._id;
         await createSession(request, response, userId);
-        const userResult = await db.query("SELECT user_id, email, display_name, role FROM users WHERE user_id = $1", [userId]);
-        const user = userResult.rows[0];
         return sendJSON(response, 201, { user: safeUser(user) });
     } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        if (error.code === "23505") return sendJSON(response, 409, { error: "An account with this email already exists." });
+        if (error.code === 11000) return sendJSON(response, 409, { error: "An account with this email already exists." });
         throw error;
-    } finally { connection.release(); }
+    }
 }
 
 async function login(request, response) {
@@ -239,12 +252,11 @@ async function login(request, response) {
     const body = await readBody(request);
     let email;
     try { email = normalizeEmail(body.email); } catch { email = ""; }
-    const userResult = email ? await db.query("SELECT user_id, email, display_name, password_hash, role, status FROM users WHERE email = $1", [email]) : { rows: [] };
-    const user = userResult.rows[0];
-    const valid = await verifyPassword(body.password, user?.password_hash || dummyPasswordHash);
+    const user = email ? await db.database.collection("users").findOne({ email }) : null;
+    const valid = await verifyPassword(body.password, user?.passwordHash || dummyPasswordHash);
     if (!user || !valid || user.status !== "active") return sendJSON(response, 401, { error: "Email or password is incorrect." });
-    await db.query("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE user_id = $1", [user.user_id]);
-    await createSession(request, response, user.user_id);
+    await db.database.collection("users").updateOne({ _id: user._id }, { $set: { lastLoginAt: new Date() } });
+    await createSession(request, response, user._id);
     return sendJSON(response, 200, { user: safeUser(user) });
 }
 
@@ -252,7 +264,7 @@ async function logout(request, response) {
     const token = cookieValue(request, SESSION_COOKIE);
     if (/^[A-Za-z0-9_-]{43}$/.test(token)) {
         const hash = crypto.createHash("sha256").update(token).digest("hex");
-        await db.query("DELETE FROM user_sessions WHERE token_hash = $1", [hash]);
+        await db.database.collection("userSessions").deleteOne({ _id: hash });
     }
     setSessionCookie(request, response, "", 0);
     return sendJSON(response, 200, { message: "Signed out." });
@@ -260,15 +272,12 @@ async function logout(request, response) {
 
 async function authProviders(response) {
     try {
-        await db.query("SELECT 1");
-        await db.query("SELECT user_id FROM users LIMIT 0");
-        await db.query("SELECT scope FROM auth_rate_limits LIMIT 0");
+        await db.connect();
+        const schema = await db.database.collection("appSettings").findOne({ _id: "schema-version" });
+        if (!schema) return sendJSON(response, 503, { error: "The database is not initialized. Run npm run migrate against this MongoDB database, then redeploy." });
     } catch (error) {
-        if (error.code === "42P01") {
-            return sendJSON(response, 503, { error: "The database schema is not ready. Run npm run migrate against this database, then redeploy." });
-        }
-        console.error("Database provider check failed:", error.code || error.name || "unknown error");
-        return sendJSON(response, 503, { error: "The application cannot reach its database. Check the hosted database host, port, credentials, and TLS settings." });
+        console.error("MongoDB provider check failed:", error.code || error.name || "unknown error");
+        return sendJSON(response, 503, { error: "The application cannot reach its MongoDB database. Check MONGODB_URI, database access, and network access settings." });
     }
     return sendJSON(response, 200, { googleEnabled: isGoogleConfigured(), passwordResetEnabled: isResetEmailConfigured() });
 }
@@ -280,22 +289,30 @@ async function requestPasswordReset(request, response) {
     let email = "";
     try { email = normalizeEmail(body.email); } catch {}
     if (email) {
-        const userResult = await db.query("SELECT user_id, email, status FROM users WHERE email = $1", [email]);
-        const user = userResult.rows[0];
+        const database = db.database;
+        const user = await database.collection("users").findOne({ email }, { projection: { email: 1, status: 1 } });
         if (user && user.status === "active") {
             const token = crypto.randomBytes(32).toString("base64url");
             const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-            await db.query("DELETE FROM password_reset_tokens WHERE user_id = $1", [user.user_id]);
-            await db.query("INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '30 minutes')", [tokenHash, user.user_id]);
+            const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+            await database.collection("passwordResetTokens").deleteMany({ userId: user._id });
+            await database.collection("passwordResetTokens").insertOne({
+                _id: tokenHash,
+                userId: user._id,
+                createdAt: new Date(),
+                expiresAt
+            });
             const resetUrl = new URL("/", applicationBaseUrl());
             resetUrl.searchParams.set("reset", token);
             try {
                 sendPasswordResetEmail(user.email, resetUrl.toString()).catch(async error => {
-                    await db.query("DELETE FROM password_reset_tokens WHERE token_hash = $1", [tokenHash]).catch(error => console.error("Could not remove failed password-reset token:", error.code || "database error"));
+                    await database.collection("passwordResetTokens").deleteOne({ _id: tokenHash })
+                        .catch(cleanupError => console.error("Could not remove failed password-reset token:", cleanupError.code || cleanupError.name || "database error"));
                     console.error("Password reset email delivery failed:", error.code || "SMTP error");
                 });
             } catch (error) {
-                await db.query("DELETE FROM password_reset_tokens WHERE token_hash = $1", [tokenHash]).catch(cleanupError => console.error("Could not remove failed password-reset token:", cleanupError.code || "database error"));
+                await database.collection("passwordResetTokens").deleteOne({ _id: tokenHash })
+                    .catch(cleanupError => console.error("Could not remove failed password-reset token:", cleanupError.code || cleanupError.name || "database error"));
                 console.error("Password reset email delivery failed:", error.code || "SMTP error");
             }
         }
@@ -312,23 +329,25 @@ async function resetPassword(request, response) {
     try { passwordHash = await hashPassword(body.password); }
     catch (error) { return sendJSON(response, error.status || 400, { error: error.message }); }
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-    const connection = await db.connect();
-    try {
-        await connection.query("BEGIN");
-        const resetResult = await connection.query(
-            "SELECT user_id FROM password_reset_tokens WHERE token_hash = $1 AND expires_at > CURRENT_TIMESTAMP FOR UPDATE", [tokenHash]
+    const database = db.database;
+    const resetCompleted = await db.withTransaction(async session => {
+        const reset = await database.collection("passwordResetTokens").findOneAndDelete({
+            _id: tokenHash,
+            expiresAt: { $gt: new Date() }
+        }, { session });
+        if (!reset) return false;
+        const userUpdate = await database.collection("users").updateOne(
+            { _id: reset.userId, status: "active" },
+            { $set: { passwordHash, updatedAt: new Date() } },
+            { session }
         );
-        const reset = resetResult.rows[0];
-        if (!reset) { await connection.query("ROLLBACK"); return sendJSON(response, 400, { error: "This reset link is invalid or expired." }); }
-        await connection.query("UPDATE users SET password_hash = $1 WHERE user_id = $2 AND status = 'active'", [passwordHash, reset.user_id]);
-        await connection.query("DELETE FROM password_reset_tokens WHERE user_id = $1", [reset.user_id]);
-        await connection.query("DELETE FROM user_sessions WHERE user_id = $1", [reset.user_id]);
-        await connection.query("COMMIT");
-        return sendJSON(response, 200, { message: "Password reset. Sign in with your new password." });
-    } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw error;
-    } finally { connection.release(); }
+        if (!userUpdate.modifiedCount) return false;
+        await database.collection("passwordResetTokens").deleteMany({ userId: reset.userId }, { session });
+        await database.collection("userSessions").deleteMany({ userId: reset.userId }, { session });
+        return true;
+    });
+    if (!resetCompleted) return sendJSON(response, 400, { error: "This reset link is invalid or expired." });
+    return sendJSON(response, 200, { message: "Password reset. Sign in with your new password." });
 }
 
 function redirectGoogleResult(response, result) {
@@ -346,7 +365,13 @@ async function startGoogleSignIn(request, response) {
     const nonceHash = crypto.createHash("sha256").update(nonce).digest("hex");
     const oauth = googleOAuthClient();
     const { codeVerifier, codeChallenge } = await oauth.generateCodeVerifierAsync();
-    await db.query("INSERT INTO oauth_attempts (state_hash, code_verifier, nonce_hash, expires_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP + INTERVAL '10 minutes')", [stateHash, codeVerifier, nonceHash]);
+    await db.database.collection("oauthAttempts").insertOne({
+        _id: stateHash,
+        codeVerifier,
+        nonceHash,
+        createdAt: new Date(),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+    });
     setOAuthStateCookie(request, response, state);
     const authUrl = oauth.generateAuthUrl({
         response_type: "code",
@@ -369,71 +394,69 @@ async function finishGoogleSignIn(request, response, url) {
     if (!state || state.length !== stateCookie.length || !crypto.timingSafeEqual(Buffer.from(state), Buffer.from(stateCookie))) return redirectGoogleResult(response, "failed");
 
     const stateHash = crypto.createHash("sha256").update(state).digest("hex");
-    const connection = await db.connect();
-    let attempt;
-    try {
-        await connection.query("BEGIN");
-        const attemptResult = await connection.query("SELECT code_verifier, nonce_hash FROM oauth_attempts WHERE state_hash = $1 AND expires_at > CURRENT_TIMESTAMP FOR UPDATE", [stateHash]);
-        const row = attemptResult.rows[0];
-        if (!row) { await connection.query("ROLLBACK"); return redirectGoogleResult(response, "failed"); }
-        attempt = row;
-        await connection.query("DELETE FROM oauth_attempts WHERE state_hash = $1", [stateHash]);
-        await connection.query("COMMIT");
-    } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw error;
-    } finally { connection.release(); }
+    const attempt = await db.database.collection("oauthAttempts").findOneAndDelete({
+        _id: stateHash,
+        expiresAt: { $gt: new Date() }
+    });
+    if (!attempt) return redirectGoogleResult(response, "failed");
 
     try {
         const code = url.searchParams.get("code");
         if (!code || code.length > 2048) return redirectGoogleResult(response, "failed");
         const oauth = googleOAuthClient();
-        const { tokens } = await oauth.getToken({ code, codeVerifier: attempt.code_verifier });
+        const { tokens } = await oauth.getToken({ code, codeVerifier: attempt.codeVerifier });
         if (!tokens.id_token) return redirectGoogleResult(response, "failed");
         const ticket = await oauth.verifyIdToken({ idToken: tokens.id_token, audience: process.env.GOOGLE_CLIENT_ID });
         const profile = ticket.getPayload();
         const nonceHash = profile?.nonce ? crypto.createHash("sha256").update(profile.nonce).digest("hex") : "";
-        if (!profile?.sub || !profile.email || profile.email_verified !== true || nonceHash !== attempt.nonce_hash) return redirectGoogleResult(response, "failed");
+        if (!profile?.sub || !profile.email || profile.email_verified !== true || nonceHash !== attempt.nonceHash) return redirectGoogleResult(response, "failed");
         const email = normalizeEmail(profile.email);
-        const connection = await db.connect();
-        let user;
         try {
-            await connection.query("BEGIN");
-            const subjectResult = await connection.query("SELECT user_id, email, display_name, role, status FROM users WHERE google_sub = $1 FOR UPDATE", [profile.sub]);
-            const bySubject = subjectResult.rows[0];
-            if (bySubject) {
-                if (bySubject.status !== "active") { await connection.query("ROLLBACK"); return redirectGoogleResult(response, "failed"); }
-                user = bySubject;
-            } else {
-                const emailResult = await connection.query("SELECT user_id, email, display_name, role, status, google_sub FROM users WHERE email = $1 FOR UPDATE", [email]);
-                const byEmail = emailResult.rows[0];
-                if (byEmail) {
-                    if (byEmail.status !== "active" || (byEmail.google_sub && byEmail.google_sub !== profile.sub)) { await connection.query("ROLLBACK"); return redirectGoogleResult(response, "failed"); }
-                    await connection.query("UPDATE users SET google_sub = $1 WHERE user_id = $2", [profile.sub, byEmail.user_id]);
-                    user = byEmail;
+            const user = await db.withTransaction(async session => {
+                const users = db.database.collection("users");
+                let account = await users.findOne({ googleSub: profile.sub }, { session });
+                if (account) {
+                    if (account.status !== "active") return null;
                 } else {
-                    const displayName = String(profile.name || email.split("@")[0]).trim().slice(0, 120) || email;
-                    const created = await connection.query(
-                        "INSERT INTO users (email, display_name, password_hash, google_sub) VALUES ($1, $2, NULL, $3) RETURNING user_id",
-                        [email, displayName, profile.sub]
-                    );
-                    const userId = created.rows[0].user_id;
-                    user = { user_id: userId, email, display_name: displayName, role: "user", status: "active" };
-                    await connection.query("INSERT INTO user_settings (user_id, business_name) VALUES ($1, $2)", [userId, `${displayName}'s business`.slice(0, 120)]);
+                    account = await users.findOne({ email }, { session });
+                    if (account) {
+                        if (account.status !== "active" || (account.googleSub && account.googleSub !== profile.sub)) return null;
+                        await users.updateOne({ _id: account._id }, { $set: { googleSub: profile.sub } }, { session });
+                        account.googleSub = profile.sub;
+                    } else {
+                        const displayName = String(profile.name || email.split("@")[0]).trim().slice(0, 120) || email;
+                        account = {
+                            _id: new ObjectId(),
+                            email,
+                            displayName,
+                            passwordHash: null,
+                            googleSub: profile.sub,
+                            role: "user",
+                            status: "active",
+                            createdAt: new Date(),
+                            lastLoginAt: null,
+                            settings: {
+                                ...defaultSettings,
+                                businessName: `${displayName}'s business`.slice(0, 120),
+                                updatedAt: new Date()
+                            }
+                        };
+                        await users.insertOne(account, { session });
+                    }
                 }
-            }
-            await connection.query("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE user_id = $1", [user.user_id]);
-            await connection.query("COMMIT");
+                account.lastLoginAt = new Date();
+                await users.updateOne({ _id: account._id }, { $set: { lastLoginAt: account.lastLoginAt } }, { session });
+                return account;
+            });
+            if (!user) return redirectGoogleResult(response, "failed");
+            appendSetCookie(response, `sixtechx_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${process.env.NODE_ENV === "production" ? "; Secure" : ""}`);
+            await createSession(request, response, user._id);
+            response.writeHead(302, { Location: "/?google=success", "Cache-Control": "no-store" });
+            response.end();
         } catch (error) {
-            try { await connection.query("ROLLBACK"); } catch {}
-            if (error.code === "23505") return redirectGoogleResult(response, "failed");
+            if (error.code === 11000) return redirectGoogleResult(response, "failed");
             throw error;
-        } finally { connection.release(); }
-
-        appendSetCookie(response, `sixtechx_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${process.env.NODE_ENV === "production" ? "; Secure" : ""}`);
-        await createSession(request, response, user.user_id);
-        response.writeHead(302, { Location: "/?google=success", "Cache-Control": "no-store" });
-        response.end();
+        }
     } catch (error) {
         console.error("Google sign-in failed:", error.code || "OAuth error");
         return redirectGoogleResult(response, "failed");
@@ -447,22 +470,25 @@ async function listUsers(request, response, url) {
     const requestedSize = Number(url.searchParams.get("pageSize") || 25);
     const pageSize = allowedSizes.includes(requestedSize) ? requestedSize : 25;
     const search = String(url.searchParams.get("search") || "").trim().slice(0, 100);
-    const where = search ? "WHERE email ILIKE $1 OR display_name ILIKE $2" : "";
-    const params = search ? [`%${search}%`, `%${search}%`] : [];
-    const userParams = [...params, pageSize, (page - 1) * pageSize];
-    const userQuery = await db.query(
-        `SELECT user_id, email, display_name, role, status, created_at, last_login_at
-         FROM users ${where} ORDER BY created_at DESC, user_id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-        userParams
-    );
-    const users = userQuery.rows;
-    const filteredResult = await db.query(`SELECT COUNT(*) AS count FROM users ${where}`, params);
-    const filtered = filteredResult.rows[0];
-    const totalsResult = await db.query("SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status = 'active') AS active, COUNT(*) FILTER (WHERE status = 'disabled') AS disabled FROM users");
-    const totals = totalsResult.rows[0];
+    const filter = search
+        ? { $or: [{ email: { $regex: escapeRegex(search), $options: "i" } }, { displayName: { $regex: escapeRegex(search), $options: "i" } }] }
+        : {};
+    const usersCollection = db.database.collection("users");
+    const [users, filteredCount, totalUsers, activeUsers, disabledUsers] = await Promise.all([
+        usersCollection.find(filter, {
+            projection: { email: 1, displayName: 1, role: 1, status: 1, createdAt: 1, lastLoginAt: 1 }
+        }).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
+        usersCollection.countDocuments(filter),
+        usersCollection.countDocuments(),
+        usersCollection.countDocuments({ status: "active" }),
+        usersCollection.countDocuments({ status: "disabled" })
+    ]);
     return sendJSON(response, 200, {
-        users: users.map(user => ({ id: Number(user.user_id), email: user.email, displayName: user.display_name, role: user.role, status: user.status, createdAt: user.created_at, lastLoginAt: user.last_login_at })),
-        page, pageSize, filteredCount: Number(filtered.count), totalUsers: Number(totals.total), activeUsers: Number(totals.active || 0), disabledUsers: Number(totals.disabled || 0)
+        users: users.map(user => ({
+            id: user._id.toString(), email: user.email, displayName: user.displayName,
+            role: user.role, status: user.status, createdAt: user.createdAt, lastLoginAt: user.lastLoginAt
+        })),
+        page, pageSize, filteredCount, totalUsers, activeUsers, disabledUsers
     });
 }
 
@@ -472,28 +498,51 @@ async function updateUser(request, response, targetId) {
     if (body.role !== undefined && !["admin", "user"].includes(body.role)) return sendJSON(response, 400, { error: "Role must be admin or user." });
     if (body.status !== undefined && !["active", "disabled"].includes(body.status)) return sendJSON(response, 400, { error: "Status must be active or disabled." });
 
-    const connection = await db.connect();
+    let id;
+    try { id = parseObjectId(targetId); }
+    catch (error) { return sendJSON(response, 400, { error: error.message }); }
+    const database = db.database;
     try {
-        await connection.query("BEGIN");
-        const targetResult = await connection.query("SELECT user_id, role, status FROM users WHERE user_id = $1 FOR UPDATE", [targetId]);
-        const target = targetResult.rows[0];
-        if (!target) { await connection.query("ROLLBACK"); return sendJSON(response, 404, { error: "User not found." }); }
-        const nextRole = body.role ?? target.role;
-        const nextStatus = body.status ?? target.status;
-        if (target.role === "admin" && target.status === "active" && (nextRole !== "admin" || nextStatus !== "active")) {
-            const admins = await connection.query("SELECT user_id FROM users WHERE role = 'admin' AND status = 'active' FOR UPDATE");
-            if (admins.rowCount <= 1) { await connection.query("ROLLBACK"); return sendJSON(response, 409, { error: "The last active administrator cannot be disabled or changed to a standard user." }); }
-        }
-        await connection.query("UPDATE users SET role = $1, status = $2 WHERE user_id = $3", [nextRole, nextStatus, targetId]);
-        if (nextStatus === "disabled") await connection.query("DELETE FROM user_sessions WHERE user_id = $1", [targetId]);
-        await connection.query("COMMIT");
-        const updatedResult = await db.query("SELECT user_id, email, display_name, role, status, created_at, last_login_at FROM users WHERE user_id = $1", [targetId]);
-        const updated = updatedResult.rows[0];
-        return sendJSON(response, 200, { user: { id: Number(updated.user_id), email: updated.email, displayName: updated.display_name, role: updated.role, status: updated.status, createdAt: updated.created_at, lastLoginAt: updated.last_login_at } });
+        const updated = await db.withTransaction(async session => {
+            await database.collection("appSettings").updateOne(
+                { _id: "admin-role-lock" }, { $inc: { version: 1 } }, { upsert: true, session }
+            );
+            const users = database.collection("users");
+            const target = await users.findOne({ _id: id }, { session });
+            if (!target) return null;
+            const nextRole = body.role ?? target.role;
+            const nextStatus = body.status ?? target.status;
+            if (target.role === "admin" && target.status === "active" && (nextRole !== "admin" || nextStatus !== "active")) {
+                if (await users.countDocuments({ role: "admin", status: "active" }, { session }) <= 1) {
+                    throw new HttpError(409, "The last active administrator cannot be disabled or changed to a standard user.");
+                }
+            }
+            await users.updateOne({ _id: id }, { $set: { role: nextRole, status: nextStatus } }, { session });
+            if (nextStatus === "disabled") {
+                await database.collection("userSessions").deleteMany({ userId: id }, { session });
+            }
+            return { ...target, role: nextRole, status: nextStatus };
+        });
+        if (!updated) return sendJSON(response, 404, { error: "User not found." });
+        return sendJSON(response, 200, { user: {
+            id: updated._id.toString(), email: updated.email, displayName: updated.displayName,
+            role: updated.role, status: updated.status, createdAt: updated.createdAt, lastLoginAt: updated.lastLoginAt
+        } });
     } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
+        if (error.status) return sendJSON(response, error.status, { error: error.message });
         throw error;
-    } finally { connection.release(); }
+    }
+}
+
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parseObjectId(value) {
+    if (typeof value !== "string" || !/^[a-f\d]{24}$/i.test(value)) {
+        throw new HttpError(400, "Select a valid record.");
+    }
+    return new ObjectId(value);
 }
 
 function readBody(request) {
@@ -541,47 +590,49 @@ function readBody(request) {
 
 function mapProduct(row) {
     return {
-        id: row.product_id, name: row.product_name, category: row.category || "",
-        price: Number(row.price), costPrice: row.cost_price === null ? null : Number(row.cost_price),
-        stock: Number(row.quantity), lowStockThreshold: Number(row.low_stock_threshold ?? 5),
-        archived: Boolean(row.archived), addedAt: row.added_at ? new Date(row.added_at).toISOString() : null
+        id: row._id.toString(), name: row.productName, category: row.category || "",
+        price: Number(row.price), costPrice: row.costPrice === null ? null : Number(row.costPrice),
+        stock: Number(row.quantity), lowStockThreshold: Number(row.lowStockThreshold ?? 5),
+        archived: Boolean(row.archived), addedAt: row.addedAt ? new Date(row.addedAt).toISOString() : null
     };
 }
 
 function mapSale(row) {
     return {
-        id: row.sale_id, product: row.product_name || row.product_label || "Deleted product",
-        quantity: Number(row.quantity_sold), unitPrice: Number(row.unit_price),
-        unitCost: row.unit_cost === null ? undefined : Number(row.unit_cost),
-        revenue: Number(row.revenue ?? row.total_amount ?? 0), total: Number(row.total_amount ?? row.revenue ?? 0),
-        totalCost: row.total_cost === null ? undefined : Number(row.total_cost),
-        grossProfit: row.gross_profit === null ? undefined : Number(row.gross_profit),
-        date: new Date(row.sale_date).toISOString()
+        id: row._id.toString(), product: row.productName || "Deleted product",
+        quantity: Number(row.quantitySold), unitPrice: Number(row.unitPrice),
+        unitCost: row.unitCost === null ? undefined : Number(row.unitCost),
+        revenue: Number(row.revenue ?? row.totalAmount ?? 0), total: Number(row.totalAmount ?? row.revenue ?? 0),
+        totalCost: row.totalCost === null ? undefined : Number(row.totalCost),
+        grossProfit: row.grossProfit === null ? undefined : Number(row.grossProfit),
+        date: new Date(row.saleDate).toISOString()
     };
 }
 
-async function getProducts(connection = db, userId) {
-    const result = await connection.query(
-        `SELECT p.*, c.category_name AS category FROM products p
-         LEFT JOIN categories c ON c.category_id = p.category_id AND c.user_id = p.user_id
-         WHERE p.user_id = $1 ORDER BY p.product_id`, [userId]
-    );
-    return result.rows.map(mapProduct);
+async function getProducts(userId) {
+    const records = await db.database.collection("products")
+        .find({ userId }).sort({ _id: 1 }).toArray();
+    return records.map(mapProduct);
 }
 
-async function getSales(connection = db, userId) {
-    const result = await connection.query(
-        `SELECT s.*, p.product_name AS product_label FROM sales s
-         LEFT JOIN products p ON p.product_id = s.product_id WHERE s.user_id = $1 ORDER BY s.sale_date DESC, s.sale_id DESC`, [userId]
-    );
-    return result.rows.map(mapSale);
+async function getSales(userId) {
+    const records = await db.database.collection("sales")
+        .find({ userId }).sort({ saleDate: -1, _id: -1 }).toArray();
+    return records.map(mapSale);
 }
 
-async function getSettings(connection = db, userId) {
-    const result = await connection.query("SELECT business_name, currency_code, locale, default_low_stock_threshold FROM user_settings WHERE user_id = $1", [userId]);
-    const row = result.rows[0];
-    if (!row) return { businessName: "SixTechX Solutions", currencyCode: "KES", locale: "en-KE", defaultLowStockThreshold: 5 };
-    return { businessName: row.business_name, currencyCode: row.currency_code, locale: row.locale, defaultLowStockThreshold: Number(row.default_low_stock_threshold) };
+async function getSettings(userId) {
+    const user = await db.database.collection("users").findOne(
+        { _id: userId },
+        { projection: { settings: 1 } }
+    );
+    if (!user?.settings) return { ...defaultSettings };
+    return {
+        businessName: user.settings.businessName,
+        currencyCode: user.settings.currencyCode,
+        locale: user.settings.locale,
+        defaultLowStockThreshold: Number(user.settings.defaultLowStockThreshold)
+    };
 }
 
 async function saveSettings(request, response) {
@@ -595,26 +646,17 @@ async function saveSettings(request, response) {
     if (!Number.isInteger(threshold) || threshold < 0 || threshold > 1000000) return sendJSON(response, 400, { error: "Default low-stock threshold must be a whole number from 0 to 1,000,000." });
     try { new Intl.NumberFormat(locale, { style: "currency", currency: currencyCode }); }
     catch { return sendJSON(response, 400, { error: "Choose a valid locale and currency combination." }); }
-    await db.query(
-        `INSERT INTO user_settings (user_id, business_name, currency_code, locale, default_low_stock_threshold)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (user_id) DO UPDATE SET business_name = EXCLUDED.business_name,
-         currency_code = EXCLUDED.currency_code, locale = EXCLUDED.locale,
-         default_low_stock_threshold = EXCLUDED.default_low_stock_threshold`,
-        [request.user.user_id, businessName, currencyCode, locale, threshold]
+    await db.database.collection("users").updateOne(
+        { _id: request.user._id },
+        { $set: {
+            "settings.businessName": businessName,
+            "settings.currencyCode": currencyCode,
+            "settings.locale": locale,
+            "settings.defaultLowStockThreshold": threshold,
+            "settings.updatedAt": new Date()
+        } }
     );
-    return sendJSON(response, 200, { message: "Settings saved.", settings: await getSettings(db, request.user.user_id) });
-}
-
-async function categoryId(connection, userId, category) {
-    const name = String(category || "").trim();
-    if (!name) return null;
-    const result = await connection.query(
-        `INSERT INTO categories (user_id, category_name) VALUES ($1, $2)
-         ON CONFLICT (user_id, category_name) DO UPDATE SET category_name = EXCLUDED.category_name
-         RETURNING category_id`, [userId, name]
-    );
-    return result.rows[0].category_id;
+    return sendJSON(response, 200, { message: "Settings saved.", settings: await getSettings(request.user._id) });
 }
 
 function validProduct(body, partial = false) {
@@ -627,6 +669,12 @@ function validProduct(body, partial = false) {
         if (body[field] === undefined && partial) continue;
         const value = Number(body[field] ?? (field === "lowStockThreshold" ? 5 : NaN));
         if (!Number.isFinite(value) || value < minimum || (field !== "price" && !Number.isInteger(value))) throw new Error(`Valid ${label} required.`);
+        if ((field === "price" || field === "costPrice") && value > MAX_PRODUCT_PRICE) {
+            throw new Error(`${label[0].toUpperCase()}${label.slice(1)} must not exceed ${MAX_PRODUCT_PRICE}.`);
+        }
+        if ((field === "stock" || field === "lowStockThreshold") && value > MAX_INTEGER) {
+            throw new Error(`${label[0].toUpperCase()}${label.slice(1)} must not exceed ${MAX_INTEGER}.`);
+        }
         result[field] = value;
     }
     if (!partial || body.category !== undefined) {
@@ -641,65 +689,74 @@ async function addProduct(request, response, user) {
     const body = await readBody(request);
     let p;
     try { p = validProduct(body); } catch (e) { return sendJSON(response, 400, { error: e.message }); }
-    const connection = await db.connect();
+    const now = new Date();
+    const product = {
+        _id: new ObjectId(),
+        userId: user._id,
+        productName: p.name,
+        category: p.category,
+        price: p.price,
+        costPrice: p.costPrice,
+        quantity: p.stock,
+        lowStockThreshold: p.lowStockThreshold,
+        archived: false,
+        addedAt: now,
+        createdAt: now,
+        updatedAt: now
+    };
     try {
-        const cat = await categoryId(connection, user.user_id, p.category);
-        const result = await connection.query(
-            `INSERT INTO products (user_id, product_name, category_id, price, cost_price, quantity, low_stock_threshold, archived, added_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, CURRENT_TIMESTAMP)
-             RETURNING product_id`,
-            [user.user_id, p.name, cat, p.price, p.costPrice, p.stock, p.lowStockThreshold]
-        );
-        const rows = await connection.query("SELECT p.*, c.category_name AS category FROM products p LEFT JOIN categories c ON c.category_id = p.category_id AND c.user_id = p.user_id WHERE p.product_id = $1 AND p.user_id = $2", [result.rows[0].product_id, user.user_id]);
-        return sendJSON(response, 201, { message: "Product added.", product: mapProduct(rows.rows[0]) });
+        await db.database.collection("products").insertOne(product);
+        return sendJSON(response, 201, { message: "Product added.", product: mapProduct(product) });
     } catch (e) {
-        if (e.code === "23505") return sendJSON(response, 409, { error: `Product "${p.name}" already exists.` });
+        if (e.code === 11000) return sendJSON(response, 409, { error: `Product "${p.name}" already exists.` });
         throw e;
-    } finally { connection.release(); }
+    }
 }
 
 async function updateProduct(request, response, id, user) {
     const body = await readBody(request);
     let p;
     try { p = validProduct(body, true); } catch (e) { return sendJSON(response, 400, { error: e.message }); }
-    const connection = await db.connect();
     try {
-        await connection.query("BEGIN");
-        const existingResult = await connection.query("SELECT product_id, quantity FROM products WHERE product_id = $1 AND user_id = $2 FOR UPDATE", [id, user.user_id]);
-        const existing = existingResult.rows[0];
-        if (!existing) { await connection.query("ROLLBACK"); return sendJSON(response, 404, { error: "Product not found." }); }
-        const fields = [], values = [];
-        const addField = (column, value) => {
-            values.push(value);
-            fields.push(`${column} = $${values.length}`);
-        };
-        if (p.name !== undefined) addField("product_name", p.name);
-        if (p.category !== undefined) addField("category_id", await categoryId(connection, user.user_id, p.category));
-        if (p.price !== undefined) addField("price", p.price);
-        if (p.costPrice !== undefined) addField("cost_price", p.costPrice);
-        if (p.stock !== undefined) addField("quantity", p.stock);
-        if (p.lowStockThreshold !== undefined) addField("low_stock_threshold", p.lowStockThreshold);
-        if (p.archived !== undefined) addField("archived", p.archived);
-        if (fields.length) {
-            values.push(id, user.user_id);
-            await connection.query(`UPDATE products SET ${fields.join(", ")} WHERE product_id = $${values.length - 1} AND user_id = $${values.length}`, values);
-        }
-        if (p.stock !== undefined && p.stock !== Number(existing.quantity)) {
-            const delta = Math.abs(p.stock - Number(existing.quantity));
-            const type = p.stock > Number(existing.quantity) ? "RESTOCK" : "ADJUSTMENT";
-            await connection.query(
-                "INSERT INTO inventory_transactions (user_id, product_id, transaction_type, quantity, notes) VALUES ($1, $2, $3, $4, 'Stock quantity changed from dashboard')",
-                [user.user_id, id, type, delta]
+        const productId = parseObjectId(id);
+        const product = await db.withTransaction(async session => {
+            const productsCollection = db.database.collection("products");
+            const existing = await productsCollection.findOne(
+                { _id: productId, userId: user._id },
+                { session }
             );
-        }
-        const rows = await connection.query("SELECT p.*, c.category_name AS category FROM products p LEFT JOIN categories c ON c.category_id = p.category_id AND c.user_id = p.user_id WHERE p.product_id = $1 AND p.user_id = $2", [id, user.user_id]);
-        await connection.query("COMMIT");
-        return sendJSON(response, 200, { message: "Product updated.", product: mapProduct(rows.rows[0]) });
+            if (!existing) return null;
+
+            const updates = { updatedAt: new Date() };
+            if (p.name !== undefined) updates.productName = p.name;
+            if (p.category !== undefined) updates.category = p.category;
+            if (p.price !== undefined) updates.price = p.price;
+            if (p.costPrice !== undefined) updates.costPrice = p.costPrice;
+            if (p.stock !== undefined) updates.quantity = p.stock;
+            if (p.lowStockThreshold !== undefined) updates.lowStockThreshold = p.lowStockThreshold;
+            if (p.archived !== undefined) updates.archived = p.archived;
+            await productsCollection.updateOne({ _id: productId, userId: user._id }, { $set: updates }, { session });
+
+            if (p.stock !== undefined && p.stock !== Number(existing.quantity)) {
+                await db.database.collection("inventoryTransactions").insertOne({
+                    _id: new ObjectId(),
+                    userId: user._id,
+                    productId,
+                    transactionType: p.stock > Number(existing.quantity) ? "RESTOCK" : "ADJUSTMENT",
+                    quantity: Math.abs(p.stock - Number(existing.quantity)),
+                    transactionDate: new Date(),
+                    notes: "Stock quantity changed from dashboard"
+                }, { session });
+            }
+            return { ...existing, ...updates };
+        });
+        if (!product) return sendJSON(response, 404, { error: "Product not found." });
+        return sendJSON(response, 200, { message: "Product updated.", product: mapProduct(product) });
     } catch (e) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        if (e.code === "23505") return sendJSON(response, 409, { error: "Product name already exists." });
+        if (e.code === 11000) return sendJSON(response, 409, { error: "Product name already exists." });
+        if (e.status) return sendJSON(response, e.status, { error: e.message });
         throw e;
-    } finally { connection.release(); }
+    }
 }
 
 async function restockProduct(request, response, id, user) {
@@ -707,77 +764,138 @@ async function restockProduct(request, response, id, user) {
     const quantity = Number(body.quantity);
     if (!Number.isSafeInteger(quantity) || quantity < 1) return sendJSON(response, 400, { error: "Enter a whole number of units greater than zero." });
 
-    const connection = await db.connect();
-    try {
-        await connection.query("BEGIN");
-        const productResult = await connection.query(
-            "SELECT product_id, quantity FROM products WHERE product_id = $1 AND user_id = $2 FOR UPDATE", [id, user.user_id]
+    let productId;
+    try { productId = parseObjectId(id); }
+    catch (error) { return sendJSON(response, 400, { error: error.message }); }
+
+    const outcome = await db.withTransaction(async session => {
+        const product = await db.database.collection("products").findOneAndUpdate(
+            { _id: productId, userId: user._id, quantity: { $lte: 2147483647 - quantity } },
+            { $inc: { quantity }, $set: { updatedAt: new Date() } },
+            { returnDocument: "after", session }
         );
-        const product = productResult.rows[0];
-        if (!product) { await connection.query("ROLLBACK"); return sendJSON(response, 404, { error: "Product not found." }); }
-        const newQuantity = Number(product.quantity) + quantity;
-        if (newQuantity > 2147483647) {
-            await connection.query("ROLLBACK");
-            return sendJSON(response, 400, { error: "That addition exceeds the maximum stock value this product can hold." });
+        if (!product) {
+            const exists = await db.database.collection("products").findOne(
+                { _id: productId, userId: user._id },
+                { projection: { _id: 1 }, session }
+            );
+            return { notFound: !exists, exceedsMaximum: Boolean(exists) };
         }
-        await connection.query("UPDATE products SET quantity = $1 WHERE product_id = $2 AND user_id = $3", [newQuantity, id, user.user_id]);
-        await connection.query(
-            "INSERT INTO inventory_transactions (user_id, product_id, transaction_type, quantity, notes) VALUES ($1, $2, 'RESTOCK', $3, 'Stock added from dashboard')",
-            [user.user_id, id, quantity]
-        );
-        await connection.query("COMMIT");
-        return sendJSON(response, 200, { message: "Stock added.", quantityAdded: quantity, stock: newQuantity });
-    } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw error;
-    } finally { connection.release(); }
+        await db.database.collection("inventoryTransactions").insertOne({
+            _id: new ObjectId(),
+            userId: user._id,
+            productId,
+            transactionType: "RESTOCK",
+            quantity,
+            transactionDate: new Date(),
+            notes: "Stock added from dashboard"
+        }, { session });
+        return { stock: product.quantity };
+    });
+    if (outcome.notFound) return sendJSON(response, 404, { error: "Product not found." });
+    if (outcome.exceedsMaximum) return sendJSON(response, 400, { error: "That addition exceeds the maximum stock value this product can hold." });
+    return sendJSON(response, 200, { message: "Stock added.", quantityAdded: quantity, stock: outcome.stock });
 }
 
 async function deleteProduct(response, id, user) {
-    const result = await db.query("DELETE FROM products WHERE product_id = $1 AND user_id = $2", [id, user.user_id]);
-    if (!result.rowCount) return sendJSON(response, 404, { error: "Product not found." });
+    let productId;
+    try { productId = parseObjectId(id); }
+    catch (error) { return sendJSON(response, 400, { error: error.message }); }
+    const deleted = await db.withTransaction(async session => {
+        const result = await db.database.collection("products").deleteOne({ _id: productId, userId: user._id }, { session });
+        if (!result.deletedCount) return false;
+        await db.database.collection("sales").updateMany(
+            { userId: user._id, productId },
+            { $set: { productId: null } },
+            { session }
+        );
+        return true;
+    });
+    if (!deleted) return sendJSON(response, 404, { error: "Product not found." });
     return sendJSON(response, 200, { message: "Product deleted." });
 }
 
 async function recordSale(request, response, user) {
     const body = await readBody(request);
-    const id = Number(body.productId);
+    let productId;
+    try { productId = parseObjectId(body.productId); }
+    catch { return sendJSON(response, 400, { error: "Select a valid product." }); }
     const quantity = Number(body.quantity);
-    if (!Number.isInteger(id) || id < 1) return sendJSON(response, 400, { error: "Select a valid product." });
     if (!Number.isInteger(quantity) || quantity <= 0) return sendJSON(response, 400, { error: "Valid quantity required." });
 
-    const connection = await db.connect();
+    let outcome;
     try {
-        await connection.query("BEGIN");
-        const productResult = await connection.query("SELECT * FROM products WHERE product_id = $1 AND user_id = $2 AND archived = FALSE FOR UPDATE", [id, user.user_id]);
-        const product = productResult.rows[0];
-        if (!product) { await connection.query("ROLLBACK"); return sendJSON(response, 404, { error: "Product not found." }); }
-        if (Number(product.quantity) < quantity) { await connection.query("ROLLBACK"); return sendJSON(response, 400, { error: `Only ${product.quantity} units left.` }); }
-        const unitPrice = body.unitPrice === undefined ? Number(product.price) : Number(body.unitPrice);
-        if (!Number.isFinite(unitPrice) || unitPrice <= 0) { await connection.query("ROLLBACK"); return sendJSON(response, 400, { error: "Valid selling price required." }); }
-        const unitCost = product.cost_price === null ? null : Number(product.cost_price);
-        const revenue = unitPrice * quantity;
-        const totalCost = unitCost === null ? null : unitCost * quantity;
-        const profit = totalCost === null ? null : revenue - totalCost;
-        await connection.query("UPDATE products SET quantity = quantity - $1 WHERE product_id = $2 AND user_id = $3", [quantity, id, user.user_id]);
-        const saleResult = await connection.query(
-            `INSERT INTO sales (user_id, product_id, product_name, quantity_sold, unit_price, total_amount, unit_cost, revenue, total_cost, gross_profit, sale_date)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)
-             RETURNING sale_id`,
-            [user.user_id, id, product.product_name, quantity, unitPrice, revenue, unitCost, revenue, totalCost, profit]
+        outcome = await db.withTransaction(async session => {
+        const productsCollection = db.database.collection("products");
+        const product = await productsCollection.findOne(
+            { _id: productId, userId: user._id, archived: false },
+            { session }
         );
-        const saleId = saleResult.rows[0].sale_id;
-        await connection.query("INSERT INTO inventory_transactions (user_id, product_id, transaction_type, quantity, notes) VALUES ($1, $2, 'SALE', $3, $4)", [user.user_id, id, quantity, `Sale #${saleId}`]);
-        await connection.query("COMMIT");
-        return sendJSON(response, 201, { message: "Sale recorded.", sale: {
-            id: saleId, product: product.product_name, quantity, unitPrice,
-            ...(unitCost === null ? {} : { unitCost, totalCost, grossProfit: profit }),
-            revenue, total: revenue, date: new Date().toISOString()
+        if (!product) return { error: "not-found" };
+        if (Number(product.quantity) < quantity) return { error: "insufficient-stock", stock: Number(product.quantity) };
+        const unitPrice = body.unitPrice === undefined ? Number(product.price) : Number(body.unitPrice);
+        if (!Number.isFinite(unitPrice) || unitPrice <= 0 || unitPrice > MAX_PRODUCT_PRICE) return { error: "invalid-price" };
+        const revenue = unitPrice * quantity;
+        const unitCost = product.costPrice === null ? null : Number(product.costPrice);
+        const totalCost = unitCost === null ? null : unitCost * quantity;
+        if (revenue > MAX_SALE_AMOUNT || totalCost > MAX_SALE_AMOUNT) return { error: "amount-too-large" };
+        const updated = await productsCollection.updateOne(
+            { _id: productId, userId: user._id, archived: false, quantity: { $gte: quantity } },
+            { $inc: { quantity: -quantity }, $set: { updatedAt: new Date() } },
+            { session }
+        );
+        if (!updated.modifiedCount) return { error: "insufficient-stock", stock: Number(product.quantity) };
+        const profit = totalCost === null ? null : revenue - totalCost;
+        const saleId = new ObjectId();
+        const saleDate = new Date();
+        await db.database.collection("sales").insertOne({
+            _id: saleId,
+            userId: user._id,
+            productId,
+            productName: product.productName,
+            quantitySold: quantity,
+            unitPrice,
+            totalAmount: revenue,
+            unitCost,
+            revenue,
+            totalCost,
+            grossProfit: profit,
+            saleDate
+        }, { session });
+        await db.database.collection("inventoryTransactions").insertOne({
+            _id: new ObjectId(),
+            userId: user._id,
+            productId,
+            transactionType: "SALE",
+            quantity,
+            transactionDate: saleDate,
+            notes: `Sale #${saleId}`
+        }, { session });
+        return {
+            id: saleId.toString(),
+            product: product.productName,
+            quantity,
+            unitPrice,
+            unitCost,
+            totalCost,
+            grossProfit: profit,
+            revenue,
+            saleDate
+        };
+        });
+    } catch (error) {
+        if (error.code === 11000) return sendJSON(response, 409, { error: "A sale with these details already exists." });
+        throw error;
+    }
+    if (outcome.error === "not-found") return sendJSON(response, 404, { error: "Product not found." });
+    if (outcome.error === "insufficient-stock") return sendJSON(response, 400, { error: `Only ${outcome.stock} units left.` });
+    if (outcome.error === "invalid-price") return sendJSON(response, 400, { error: "Valid selling price required." });
+    if (outcome.error === "amount-too-large") return sendJSON(response, 400, { error: "Sale amount exceeds the maximum supported value." });
+    return sendJSON(response, 201, { message: "Sale recorded.", sale: {
+            id: outcome.id, product: outcome.product, quantity: outcome.quantity, unitPrice: outcome.unitPrice,
+            ...(outcome.unitCost === null ? {} : { unitCost: outcome.unitCost, totalCost: outcome.totalCost, grossProfit: outcome.grossProfit }),
+            revenue: outcome.revenue, total: outcome.revenue, date: outcome.saleDate.toISOString()
         } });
-    } catch (e) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw e;
-    } finally { connection.release(); }
 }
 
 async function serveStatic(response, requestPath) {
@@ -807,11 +925,17 @@ async function handleRequest(request, response) {
         try { requestUrl = new URL(request.url, `http://${request.headers.host}`); }
         catch { throw new HttpError(400, "Invalid request path."); }
         const requestPath = requestUrl.pathname;
+        const isApiRequest = requestPath.startsWith("/api/");
+        if (isApiRequest) {
+            await db.connect();
+            if (requestPath !== "/api/auth/providers" && !await db.isSchemaReady()) {
+                return sendJSON(response, 503, { error: "The MongoDB database is not initialized. Run npm run migrate against this database, then redeploy." });
+            }
+        }
         const googleCallback = requestPath === "/api/auth/google/callback" && request.method === "GET";
         // External email clients open reset links as top-level navigations. The
         // browser marks that GET as cross-site, so enforce origin checks on API
         // calls and state-changing requests rather than static page navigation.
-        const isApiRequest = requestPath.startsWith("/api/");
         const isStateChangingRequest = !["GET", "HEAD", "OPTIONS"].includes(request.method);
         const origin = request.headers.origin;
         if (!googleCallback && (isApiRequest || isStateChangingRequest) && origin && origin !== `http://${request.headers.host}` && origin !== `https://${request.headers.host}`) {
@@ -836,59 +960,54 @@ async function handleRequest(request, response) {
             if (requestPath.startsWith("/api/admin/") && request.user.role !== "admin") return sendJSON(response, 403, { error: "Administrator access is required." });
         }
         if (requestPath === "/api/data" && request.method === "GET") {
-            const [products, sales, settings] = await Promise.all([getProducts(db, request.user.user_id), getSales(db, request.user.user_id), getSettings(db, request.user.user_id)]);
+            const [products, sales, settings] = await Promise.all([
+                getProducts(request.user._id),
+                getSales(request.user._id),
+                getSettings(request.user._id)
+            ]);
             return sendJSON(response, 200, { products, sales, settings });
         }
-        if (requestPath === "/api/settings" && request.method === "GET") return sendJSON(response, 200, await getSettings(db, request.user.user_id));
+        if (requestPath === "/api/settings" && request.method === "GET") return sendJSON(response, 200, await getSettings(request.user._id));
         if (requestPath === "/api/settings" && request.method === "PUT") return await saveSettings(request, response);
         if (requestPath === "/api/products" && request.method === "POST") return await addProduct(request, response, request.user);
-        const restockMatch = requestPath.match(/^\/api\/products\/(\d+)\/restock$/);
-        if (restockMatch && request.method === "POST") return await restockProduct(request, response, Number(restockMatch[1]), request.user);
-        const match = requestPath.match(/^\/api\/products\/(\d+)$/);
-        if (match && request.method === "PUT") return await updateProduct(request, response, Number(match[1]), request.user);
-        if (match && request.method === "DELETE") return await deleteProduct(response, Number(match[1]), request.user);
+        const restockMatch = requestPath.match(/^\/api\/products\/([a-f\d]{24})\/restock$/i);
+        if (restockMatch && request.method === "POST") return await restockProduct(request, response, restockMatch[1], request.user);
+        const match = requestPath.match(/^\/api\/products\/([a-f\d]{24})$/i);
+        if (match && request.method === "PUT") return await updateProduct(request, response, match[1], request.user);
+        if (match && request.method === "DELETE") return await deleteProduct(response, match[1], request.user);
         if (requestPath === "/api/sales" && request.method === "POST") return await recordSale(request, response, request.user);
         if (requestPath === "/api/admin/users" && request.method === "GET") return await listUsers(request, response, new URL(request.url, `http://${request.headers.host}`));
-        const adminUserMatch = requestPath.match(/^\/api\/admin\/users\/(\d+)$/);
-        if (adminUserMatch && request.method === "PATCH") return await updateUser(request, response, Number(adminUserMatch[1]));
+        const adminUserMatch = requestPath.match(/^\/api\/admin\/users\/([a-f\d]{24})$/i);
+        if (adminUserMatch && request.method === "PATCH") return await updateUser(request, response, adminUserMatch[1]);
         if (requestPath.startsWith("/api/")) return sendJSON(response, 404, { error: "API route not found." });
         if (request.method !== "GET") { response.writeHead(405); return response.end("Method not allowed"); }
         await serveStatic(response, requestPath);
     } catch (error) {
         console.error("Server error:", error.message);
-        if (error.code === "42P01") {
-            return sendJSON(response, 503, { error: "The database schema is not ready. Run npm run migrate against this database, then redeploy." });
+        if (["MongoServerSelectionError", "MongoNetworkError", "MongoNetworkTimeoutError"].includes(error.name)
+            || (error.name === "MongoServerError" && [13, 18, 8000].includes(error.code))) {
+            return sendJSON(response, 503, { error: "The application cannot reach MongoDB. Check MONGODB_URI, Atlas network access, and database credentials." });
         }
-        if (["ETIMEDOUT", "ECONNREFUSED", "ENOTFOUND", "28P01", "3D000", "08000", "08003", "08006", "08001"].includes(error.code)) {
-            return sendJSON(response, 503, { error: "The application cannot reach its database. Check the hosted database host, port, credentials, and TLS settings." });
-        }
-        const status = error.status || (error.code === "23505" ? 409 : 500);
-        sendJSON(response, status, { error: error.status ? error.message : error.code === "23505" ? "A record with these details already exists." : "Server error." });
+        const status = error.status || (error.code === 11000 ? 409 : 500);
+        sendJSON(response, status, { error: error.status ? error.message : error.code === 11000 ? "A record with these details already exists." : "Server error." });
     }
 }
 
 const server = http.createServer(handleRequest);
 
 async function start() {
-    await db.query("SELECT 1");
-    const sessionCleanup = setInterval(() => {
-        db.query("DELETE FROM user_sessions WHERE expires_at <= CURRENT_TIMESTAMP").catch(error => console.error("Session cleanup failed.", error.code || "database error"));
-        db.query("DELETE FROM password_reset_tokens WHERE expires_at <= CURRENT_TIMESTAMP").catch(error => console.error("Reset token cleanup failed.", error.code || "database error"));
-        db.query("DELETE FROM oauth_attempts WHERE expires_at <= CURRENT_TIMESTAMP").catch(error => console.error("OAuth state cleanup failed.", error.code || "database error"));
-        db.query("DELETE FROM auth_rate_limits WHERE expires_at <= CURRENT_TIMESTAMP").catch(error => console.error("Rate limit cleanup failed.", error.code || "database error"));
-    }, 60 * 60 * 1000);
-    sessionCleanup.unref();
+    await db.connect();
     server.listen(PORT, HOST, () => console.log(`SixTechX Inventory is ready at http://${HOST}:${PORT}`));
 }
 
 if (require.main === module) {
     start().catch(error => {
-        console.error("Could not connect to PostgreSQL:", error.message);
+        console.error("Could not connect to MongoDB:", error.message);
         process.exitCode = 1;
     });
 
-    process.on("SIGINT", async () => { server.close(); await db.end(); process.exit(0); });
-    process.on("SIGTERM", async () => { server.close(); await db.end(); process.exit(0); });
+    process.on("SIGINT", async () => { server.close(); await db.close(); process.exit(0); });
+    process.on("SIGTERM", async () => { server.close(); await db.close(); process.exit(0); });
 }
 
 module.exports = handleRequest;

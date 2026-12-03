@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "google-auth-library": "^11.3.4",
-    "nodemailer": "^10.6.1",
-    "pg": "^8.23.1"
+    "mongodb": "^7.9.1",
+    "nodemailer": "^10.6.1"
   }
 }

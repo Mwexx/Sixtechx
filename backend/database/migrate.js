@@ -1,6 +1,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const pool = require("../config/database");
+const { ObjectId } = require("mongodb");
+const db = require("../config/database");
 
 const migrationKey = "json-import-v1";
 
@@ -27,100 +28,108 @@ async function readLegacyArray(filePath) {
     }
 }
 
-async function migrate() {
-    const schema = await fs.readFile(path.join(__dirname, "schema.sql"), "utf8");
-    await pool.query(schema);
-    await pool.query("INSERT INTO app_settings (setting_id, business_name, currency_code, locale, default_low_stock_threshold) VALUES (1, 'SixTechX Solutions', 'KES', 'en-KE', 5) ON CONFLICT (setting_id) DO NOTHING");
-
-    const connection = await pool.connect();
-    try {
-        await connection.query("BEGIN");
-        await connection.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["sixtechx-database-migration"]);
-        const done = await connection.query("SELECT migration_key FROM data_migrations WHERE migration_key = $1", [migrationKey]);
-        if (done.rowCount) {
-            const products = await connection.query("SELECT COUNT(*) AS count FROM products");
-            const sales = await connection.query("SELECT COUNT(*) AS count FROM sales");
-            await connection.query("COMMIT");
-            console.log(`JSON import already completed; no records were changed. Database totals: ${products.rows[0].count} products, ${sales.rows[0].count} sales.`);
-            return;
-        }
-
-        const legacyData = path.join(__dirname, "..", "..", "archive", "legacy-data");
-        const products = await readLegacyArray(path.join(legacyData, "inventory.json"));
-        const sales = await readLegacyArray(path.join(legacyData, "sales.json"));
-        const idsByName = new Map();
-
-        for (const product of products) {
-            const name = String(product.name || "").trim();
-            if (!name) throw new Error("A product is missing its name.");
-            const categoryName = String(product.category || "").trim();
-            let categoryId = null;
-            if (categoryName) {
-                const category = await connection.query(
-                    "SELECT category_id FROM categories WHERE user_id IS NULL AND category_name = $1 LIMIT 1",
-                    [categoryName]
-                );
-                if (category.rowCount) {
-                    categoryId = category.rows[0].category_id;
-                } else {
-                    const createdCategory = await connection.query(
-                        "INSERT INTO categories (category_name) VALUES ($1) RETURNING category_id",
-                        [categoryName]
-                    );
-                    categoryId = createdCategory.rows[0].category_id;
-                }
-            }
-            const result = await connection.query(
-                `INSERT INTO products
-                 (product_name, category_id, price, cost_price, quantity, low_stock_threshold, archived, added_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 RETURNING product_id`,
-                [name, categoryId, Number(product.price || 0), nullableNumber(product.costPrice), Number(product.stock || 0),
-                    Number.isFinite(Number(product.lowStockThreshold)) ? Number(product.lowStockThreshold) : 5,
-                    Boolean(product.archived), product.addedAt ? sourceDate(product.addedAt) : null]
-            );
-            const productId = result.rows[0].product_id;
-            idsByName.set(name.toLowerCase(), productId);
-            if (Number(product.stock || 0) > 0) {
-                await connection.query(
-                    "INSERT INTO inventory_transactions (product_id, transaction_type, quantity, notes) VALUES ($1, 'RESTOCK', $2, 'Opening balance imported from JSON')",
-                    [productId, Number(product.stock)]
-                );
-            }
-        }
-
-        for (const sale of sales) {
-            const name = String(sale.product || "").trim();
-            const quantity = Number(sale.quantity);
-            const unitPrice = Number(sale.unitPrice || 0);
-            if (!name || !Number.isFinite(quantity) || quantity <= 0) throw new Error("A sales record has an invalid product or quantity.");
-            const unitCost = nullableNumber(sale.unitCost ?? sale.costPrice);
-            const revenue = nullableNumber(sale.revenue ?? sale.total) ?? unitPrice * quantity;
-            const totalCost = nullableNumber(sale.totalCost) ?? (unitCost === null ? null : unitCost * quantity);
-            const profit = nullableNumber(sale.grossProfit) ?? (totalCost === null ? null : revenue - totalCost);
-            await connection.query(
-                `INSERT INTO sales
-                 (product_id, product_name, quantity_sold, unit_price, total_amount, unit_cost, revenue, total_cost, gross_profit, sale_date)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-                [idsByName.get(name.toLowerCase()) ?? null, name, quantity, unitPrice, revenue, unitCost, revenue, totalCost, profit, sourceDate(sale.date)]
-            );
-        }
-
-        await connection.query("INSERT INTO data_migrations (migration_key) VALUES ($1)", [migrationKey]);
-        await connection.query("COMMIT");
-        const totalProducts = await pool.query("SELECT COUNT(*) AS count FROM products");
-        const totalSales = await pool.query("SELECT COUNT(*) AS count FROM sales");
-        console.log(`Imported ${products.length} products and ${sales.length} sales. Database totals: ${totalProducts.rows[0].count} products, ${totalSales.rows[0].count} sales. Existing JSON files were left unchanged.`);
-    } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw error;
-    } finally {
-        connection.release();
+async function migrateLegacyData(database) {
+    const dataMigrations = database.collection("dataMigrations");
+    const existing = await dataMigrations.findOne({ _id: migrationKey });
+    if (existing) {
+        const [productCount, saleCount] = await Promise.all([
+            database.collection("products").countDocuments(),
+            database.collection("sales").countDocuments()
+        ]);
+        console.log(`JSON import already completed; no records were changed. Database totals: ${productCount} products, ${saleCount} sales.`);
+        return;
     }
+
+    const legacyData = path.join(__dirname, "..", "..", "archive", "legacy-data");
+    const products = await readLegacyArray(path.join(legacyData, "inventory.json"));
+    const sales = await readLegacyArray(path.join(legacyData, "sales.json"));
+    const idsByName = new Map();
+    const now = new Date();
+    const productDocuments = products.map(product => {
+        const productName = String(product.name || "").trim();
+        if (!productName) throw new Error("A product is missing its name.");
+        const document = {
+            _id: new ObjectId(),
+            productName,
+            category: String(product.category || "").trim(),
+            price: Number(product.price || 0),
+            costPrice: nullableNumber(product.costPrice),
+            quantity: Number(product.stock || 0),
+            lowStockThreshold: Number.isFinite(Number(product.lowStockThreshold)) ? Number(product.lowStockThreshold) : 5,
+            archived: Boolean(product.archived),
+            addedAt: product.addedAt ? sourceDate(product.addedAt) : null,
+            createdAt: now,
+            updatedAt: now
+        };
+        idsByName.set(productName.toLowerCase(), document._id);
+        return document;
+    });
+
+    const saleDocuments = sales.map(sale => {
+        const productName = String(sale.product || "").trim();
+        const quantitySold = Number(sale.quantity);
+        const unitPrice = Number(sale.unitPrice || 0);
+        if (!productName || !Number.isFinite(quantitySold) || quantitySold <= 0) {
+            throw new Error("A sales record has an invalid product or quantity.");
+        }
+        const unitCost = nullableNumber(sale.unitCost ?? sale.costPrice);
+        const revenue = nullableNumber(sale.revenue ?? sale.total) ?? unitPrice * quantitySold;
+        const totalCost = nullableNumber(sale.totalCost) ?? (unitCost === null ? null : unitCost * quantitySold);
+        return {
+            _id: new ObjectId(),
+            productId: idsByName.get(productName.toLowerCase()) ?? null,
+            productName,
+            quantitySold,
+            unitPrice,
+            totalAmount: revenue,
+            unitCost,
+            revenue,
+            totalCost,
+            grossProfit: nullableNumber(sale.grossProfit) ?? (totalCost === null ? null : revenue - totalCost),
+            saleDate: sourceDate(sale.date),
+            imported: true
+        };
+    });
+
+    await db.withTransaction(async session => {
+        if (await dataMigrations.findOne({ _id: migrationKey }, { session })) return;
+
+        if (productDocuments.length) {
+            await database.collection("products").insertMany(productDocuments, { session });
+        }
+        const importedTransactions = productDocuments
+            .filter(product => product.quantity > 0)
+            .map(product => ({
+                _id: new ObjectId(),
+                productId: product._id,
+                transactionType: "RESTOCK",
+                quantity: product.quantity,
+                transactionDate: now,
+                notes: "Opening balance imported from JSON",
+                imported: true
+            }));
+        if (importedTransactions.length) {
+            await database.collection("inventoryTransactions").insertMany(importedTransactions, { session });
+        }
+        if (saleDocuments.length) {
+            await database.collection("sales").insertMany(saleDocuments, { session });
+        }
+        await dataMigrations.insertOne({ _id: migrationKey, completedAt: now }, { session });
+    });
+
+    const [productCount, saleCount] = await Promise.all([
+        database.collection("products").countDocuments(),
+        database.collection("sales").countDocuments()
+    ]);
+    console.log(`Imported ${products.length} products and ${sales.length} sales. Database totals: ${productCount} products, ${saleCount} sales. Existing JSON files were left unchanged.`);
 }
 
-migrate().then(() => pool.end()).catch(async error => {
+async function main() {
+    await db.ensureSchema();
+    await migrateLegacyData(db.database);
+}
+
+main().catch(error => {
     console.error("Migration failed:", error.message);
-    await pool.end();
     process.exitCode = 1;
-});
+}).finally(() => db.close());

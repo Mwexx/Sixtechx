@@ -11,10 +11,10 @@ try {
 
 module.exports = (request, response) => {
     if (initializationError) {
-        const missingDatabaseCredentials = String(initializationError.message || "").includes("Set DATABASE_URL");
+        const missingDatabaseCredentials = String(initializationError.message || "").includes("Set MONGODB_URI");
         response.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         response.end(JSON.stringify({ error: missingDatabaseCredentials
-            ? "The PostgreSQL connection string is missing from the deployment. Add DATABASE_URL in Vercel."
+            ? "The MongoDB connection string is missing from the deployment. Add MONGODB_URI in Vercel."
             : "The backend could not start. Check the Vercel Function runtime logs." }));
         return;
     }

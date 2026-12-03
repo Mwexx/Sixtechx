@@ -46,49 +46,48 @@ async function main() {
     const confirmation = await readHidden("Confirm admin password: ");
     if (password !== confirmation) throw new Error("Passwords did not match.");
     const passwordHash = await hashPassword(password);
-    const connection = await db.connect();
-    try {
-        await connection.query("BEGIN");
-        const existingResult = await connection.query("SELECT user_id, display_name FROM users WHERE email = $1 FOR UPDATE", [email]);
-        const existing = existingResult.rows[0];
-        let userId;
-        if (existing) {
-            userId = existing.user_id;
-            await connection.query("UPDATE users SET password_hash = $1, role = 'admin', status = 'active' WHERE user_id = $2", [passwordHash, userId]);
-        } else {
-            const created = await connection.query(
-                "INSERT INTO users (email, display_name, password_hash, role, status) VALUES ($1, 'SixTechX Administrator', $2, 'admin', 'active') RETURNING user_id",
-                [email, passwordHash]
-            );
-            userId = created.rows[0].user_id;
-        }
-
-        await connection.query(
-            `INSERT INTO user_settings (user_id, business_name, currency_code, locale, default_low_stock_threshold)
-             SELECT $1, business_name, currency_code, locale, default_low_stock_threshold FROM app_settings WHERE setting_id = 1
-             ON CONFLICT (user_id) DO NOTHING`, [userId]
+    await db.ensureSchema();
+    const database = db.database;
+    const now = new Date();
+    const appSettings = await database.collection("appSettings").findOne({ _id: 1 });
+    const { user, claimed } = await db.withTransaction(async session => {
+        const account = await database.collection("users").findOneAndUpdate(
+            { email },
+            {
+                $set: { passwordHash, role: "admin", status: "active" },
+                $setOnInsert: {
+                    email,
+                    displayName: "SixTechX Administrator",
+                    googleSub: null,
+                    createdAt: now,
+                    settings: {
+                        businessName: appSettings.businessName,
+                        currencyCode: appSettings.currencyCode,
+                        locale: appSettings.locale,
+                        defaultLowStockThreshold: appSettings.defaultLowStockThreshold,
+                        updatedAt: now
+                    }
+                }
+            },
+            { upsert: true, returnDocument: "after", session }
         );
-        await connection.query("INSERT INTO user_settings (user_id, business_name) VALUES ($1, 'SixTechX Solutions') ON CONFLICT (user_id) DO NOTHING", [userId]);
-        const claimed = {};
-        for (const table of ["categories", "products", "sales", "inventory_transactions"]) {
-            const result = await connection.query(`UPDATE ${table} SET user_id = $1 WHERE user_id IS NULL`, [userId]);
-            claimed[table] = result.rowCount;
+        const claimedRecords = {};
+        for (const collectionName of ["products", "sales", "inventoryTransactions"]) {
+            const result = await database.collection(collectionName).updateMany(
+                { userId: { $exists: false } },
+                { $set: { userId: account._id } },
+                { session }
+            );
+            claimedRecords[collectionName] = result.modifiedCount;
         }
-        await connection.query("DELETE FROM user_sessions WHERE user_id = $1", [userId]);
-        await connection.query("COMMIT");
-        console.log(`Administrator account ready for ${email}. Sign in with the password you just set.`);
-        console.log(`Assigned legacy records: ${claimed.products} products, ${claimed.sales} sales.`);
-    } catch (error) {
-        try { await connection.query("ROLLBACK"); } catch {}
-        throw error;
-    } finally {
-        connection.release();
-        await db.end();
-    }
+        await database.collection("userSessions").deleteMany({ userId: account._id }, { session });
+        return { user: account, claimed: claimedRecords };
+    });
+    console.log(`Administrator account ready for ${email}. Sign in with the password you just set.`);
+    console.log(`Assigned legacy records: ${claimed.products} products, ${claimed.sales} sales.`);
 }
 
-main().catch(async error => {
+main().catch(error => {
     console.error(error.message);
-    await db.end();
     process.exitCode = 1;
-});
+}).finally(() => db.close());

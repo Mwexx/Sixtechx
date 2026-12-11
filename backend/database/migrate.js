@@ -102,7 +102,9 @@ async function migrateLegacyData(database) {
             .map(product => ({
                 _id: new ObjectId(),
                 productId: product._id,
+                productName: product.productName,
                 transactionType: "RESTOCK",
+                movementDirection: "IN",
                 quantity: product.quantity,
                 transactionDate: now,
                 notes: "Opening balance imported from JSON",

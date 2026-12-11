@@ -621,6 +621,182 @@ async function getSales(userId) {
     return records.map(mapSale);
 }
 
+function localCalendarDate(year, month, day, timeZone) {
+    let timestamp = Date.UTC(year, month - 1, day);
+    const formatter = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23"
+    });
+    const target = Date.UTC(year, month - 1, day);
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const parts = Object.fromEntries(formatter.formatToParts(new Date(timestamp)).map(part => [part.type, part.value]));
+        const represented = Date.UTC(
+            Number(parts.year),
+            Number(parts.month) - 1,
+            Number(parts.day),
+            Number(parts.hour),
+            Number(parts.minute),
+            Number(parts.second)
+        );
+        const adjustment = target - represented;
+        timestamp += adjustment;
+        if (adjustment === 0) break;
+    }
+    return new Date(timestamp);
+}
+
+function inventoryTransactionRange(requestUrl) {
+    const period = requestUrl.searchParams.get("period") || "month";
+    const value = requestUrl.searchParams.get("date") || "";
+    const timeZone = requestUrl.searchParams.get("timeZone") || "UTC";
+    let year;
+    let month = 1;
+    let day = 1;
+    if (period === "day" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        [year, month, day] = value.split("-").map(Number);
+        const selected = new Date(Date.UTC(year, month - 1, day));
+        if (selected.toISOString().slice(0, 10) !== value) year = NaN;
+    } else if (period === "month" && /^\d{4}-\d{2}$/.test(value)) {
+        [year, month] = value.split("-").map(Number);
+        if (month < 1 || month > 12) year = NaN;
+    } else if (period === "year" && /^\d{4}$/.test(value)) {
+        year = Number(value);
+    }
+
+    if (!Number.isInteger(year) || year < 1000 || year > 9999 || !Number.isInteger(month) || !Number.isInteger(day)) {
+        throw new HttpError(400, "Select a valid day, month, or year.");
+    }
+
+    try { new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date()); }
+    catch { throw new HttpError(400, "Choose a valid time zone."); }
+
+    const next = new Date(Date.UTC(year, month - 1, day));
+    if (period === "day") next.setUTCDate(next.getUTCDate() + 1);
+    else if (period === "month") next.setUTCMonth(next.getUTCMonth() + 1);
+    else next.setUTCFullYear(next.getUTCFullYear() + 1);
+    const start = localCalendarDate(year, month, day, timeZone);
+    const end = localCalendarDate(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), timeZone);
+    return { period, start, end };
+}
+
+async function getInventoryTransactions(userId, requestUrl) {
+    const { start, end } = inventoryTransactionRange(requestUrl);
+    const dateRange = { $gte: start, $lt: end };
+    const movementCollection = db.database.collection("inventoryTransactions");
+    const salesCollection = db.database.collection("sales");
+    const [movementResults, importedSaleResults] = await Promise.all([
+        movementCollection.aggregate([
+            { $match: { userId, transactionDate: dateRange } },
+            { $addFields: {
+                movementDirection: {
+                    $ifNull: ["$movementDirection", {
+                        $switch: {
+                            branches: [
+                                { case: { $eq: ["$transactionType", "RESTOCK"] }, then: "IN" },
+                                { case: { $eq: ["$transactionType", "SALE"] }, then: "OUT" },
+                                { case: { $eq: ["$transactionType", "ADJUSTMENT"] }, then: "OUT" }
+                            ],
+                            default: "OTHER"
+                        }
+                    }]
+                }
+            } },
+            { $facet: {
+                summary: [{ $group: {
+                    _id: null,
+                    stockIn: { $sum: { $cond: [{ $eq: ["$movementDirection", "IN"] }, "$quantity", 0] } },
+                    stockOut: { $sum: { $cond: [{ $eq: ["$movementDirection", "OUT"] }, "$quantity", 0] } },
+                    transactionCount: { $sum: 1 }
+                } }],
+                transactions: [
+                    { $sort: { transactionDate: -1, _id: -1 } },
+                    { $limit: 501 },
+                    { $project: {
+                        _id: 1,
+                        productId: 1,
+                        productName: 1,
+                        transactionType: 1,
+                        movementDirection: 1,
+                        quantity: 1,
+                        transactionDate: 1,
+                        notes: 1
+                    } }
+                ]
+            } }
+        ]).toArray(),
+        salesCollection.aggregate([
+            { $match: { userId, imported: true, saleDate: dateRange } },
+            { $facet: {
+                summary: [{ $group: {
+                    _id: null,
+                    stockOut: { $sum: "$quantitySold" },
+                    transactionCount: { $sum: 1 }
+                } }],
+                transactions: [
+                    { $sort: { saleDate: -1, _id: -1 } },
+                    { $limit: 501 },
+                    { $project: {
+                        _id: 1,
+                        productId: 1,
+                        productName: 1,
+                        quantity: "$quantitySold",
+                        transactionDate: "$saleDate",
+                        notes: { $literal: "Imported sale" }
+                    } }
+                ]
+            } }
+        ]).toArray()
+    ]);
+
+    const movements = movementResults[0] || {};
+    const importedSales = importedSaleResults[0] || {};
+    const movementSummary = movements.summary?.[0] || {};
+    const importedSummary = importedSales.summary?.[0] || {};
+    const records = [
+        ...(movements.transactions || []),
+        ...(importedSales.transactions || []).map(record => ({
+            ...record,
+            transactionType: "SALE",
+            movementDirection: "OUT"
+        }))
+    ].sort((a, b) => new Date(b.transactionDate) - new Date(a.transactionDate) || String(b._id).localeCompare(String(a._id)));
+    const hasMore = records.length > 500;
+    const visibleRecords = records.slice(0, 500);
+    const productIds = [...new Map(visibleRecords
+        .filter(record => !record.productName && record.productId)
+        .map(record => [record.productId.toString(), record.productId])).values()];
+    const productsById = productIds.length
+        ? await db.database.collection("products")
+            .find({ userId, _id: { $in: productIds } }, { projection: { productName: 1 } })
+            .toArray()
+        : [];
+    const productNames = new Map(productsById.map(product => [product._id.toString(), product.productName]));
+
+    return {
+        summary: {
+            stockIn: Number(movementSummary.stockIn || 0),
+            stockOut: Number(movementSummary.stockOut || 0) + Number(importedSummary.stockOut || 0),
+            transactionCount: Number(movementSummary.transactionCount || 0) + Number(importedSummary.transactionCount || 0)
+        },
+        hasMore,
+        transactions: visibleRecords.map(record => ({
+            id: record._id.toString(),
+            product: record.productName || productNames.get(record.productId?.toString()) || "Deleted product",
+            direction: record.movementDirection || "OTHER",
+            type: record.transactionType || "SALE",
+            quantity: Number(record.quantity),
+            date: new Date(record.transactionDate).toISOString(),
+            notes: record.notes || ""
+        }))
+    };
+}
+
 async function getSettings(userId) {
     const user = await db.database.collection("users").findOne(
         { _id: userId },
@@ -705,7 +881,22 @@ async function addProduct(request, response, user) {
         updatedAt: now
     };
     try {
-        await db.database.collection("products").insertOne(product);
+        await db.withTransaction(async session => {
+            await db.database.collection("products").insertOne(product, { session });
+            if (p.stock > 0) {
+                await db.database.collection("inventoryTransactions").insertOne({
+                    _id: new ObjectId(),
+                    userId: user._id,
+                    productId: product._id,
+                    productName: product.productName,
+                    transactionType: "RESTOCK",
+                    movementDirection: "IN",
+                    quantity: p.stock,
+                    transactionDate: now,
+                    notes: "Opening stock recorded when product was added"
+                }, { session });
+            }
+        });
         return sendJSON(response, 201, { message: "Product added.", product: mapProduct(product) });
     } catch (e) {
         if (e.code === 11000) return sendJSON(response, 409, { error: `Product "${p.name}" already exists.` });
@@ -738,11 +929,14 @@ async function updateProduct(request, response, id, user) {
             await productsCollection.updateOne({ _id: productId, userId: user._id }, { $set: updates }, { session });
 
             if (p.stock !== undefined && p.stock !== Number(existing.quantity)) {
+                const stockIncreased = p.stock > Number(existing.quantity);
                 await db.database.collection("inventoryTransactions").insertOne({
                     _id: new ObjectId(),
                     userId: user._id,
                     productId,
-                    transactionType: p.stock > Number(existing.quantity) ? "RESTOCK" : "ADJUSTMENT",
+                    productName: updates.productName || existing.productName,
+                    transactionType: stockIncreased ? "RESTOCK" : "ADJUSTMENT",
+                    movementDirection: stockIncreased ? "IN" : "OUT",
                     quantity: Math.abs(p.stock - Number(existing.quantity)),
                     transactionDate: new Date(),
                     notes: "Stock quantity changed from dashboard"
@@ -786,6 +980,8 @@ async function restockProduct(request, response, id, user) {
             userId: user._id,
             productId,
             transactionType: "RESTOCK",
+            movementDirection: "IN",
+            productName: product.productName,
             quantity,
             transactionDate: new Date(),
             notes: "Stock added from dashboard"
@@ -802,8 +998,24 @@ async function deleteProduct(response, id, user) {
     try { productId = parseObjectId(id); }
     catch (error) { return sendJSON(response, 400, { error: error.message }); }
     const deleted = await db.withTransaction(async session => {
-        const result = await db.database.collection("products").deleteOne({ _id: productId, userId: user._id }, { session });
+        const productsCollection = db.database.collection("products");
+        const product = await productsCollection.findOne({ _id: productId, userId: user._id }, { session });
+        if (!product) return false;
+        const result = await productsCollection.deleteOne({ _id: productId, userId: user._id }, { session });
         if (!result.deletedCount) return false;
+        if (Number(product.quantity) > 0) {
+            await db.database.collection("inventoryTransactions").insertOne({
+                _id: new ObjectId(),
+                userId: user._id,
+                productId,
+                productName: product.productName,
+                transactionType: "ADJUSTMENT",
+                movementDirection: "OUT",
+                quantity: Number(product.quantity),
+                transactionDate: new Date(),
+                notes: "Remaining stock removed when product was deleted"
+            }, { session });
+        }
         await db.database.collection("sales").updateMany(
             { userId: user._id, productId },
             { $set: { productId: null } },
@@ -867,6 +1079,8 @@ async function recordSale(request, response, user) {
             userId: user._id,
             productId,
             transactionType: "SALE",
+            movementDirection: "OUT",
+            productName: product.productName,
             quantity,
             transactionDate: saleDate,
             notes: `Sale #${saleId}`
@@ -966,6 +1180,9 @@ async function handleRequest(request, response) {
                 getSettings(request.user._id)
             ]);
             return sendJSON(response, 200, { products, sales, settings });
+        }
+        if (requestPath === "/api/inventory-transactions" && request.method === "GET") {
+            return sendJSON(response, 200, await getInventoryTransactions(request.user._id, requestUrl));
         }
         if (requestPath === "/api/settings" && request.method === "GET") return sendJSON(response, 200, await getSettings(request.user._id));
         if (requestPath === "/api/settings" && request.method === "PUT") return await saveSettings(request, response);

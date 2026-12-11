@@ -115,6 +115,9 @@ tbody tr:hover { background: #f8fafc; }
 .report-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
 .report-summary .alert-item { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
 .report-summary .alert-item strong { color: var(--text); text-align: right; }
+.movement-in { color: var(--success); font-weight: bold; }
+.movement-out { color: var(--danger); font-weight: bold; }
+.movement-limit-note { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
 .settings-grid { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .auth-shell { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(circle at top left, #dbeafe, transparent 42%), var(--background); }
 .auth-card { width: min(920px, 100%); background: #fff; border: 1px solid var(--border); border-radius: 18px; padding: clamp(22px, 5vw, 48px); box-shadow: 0 18px 48px rgba(15, 23, 42, .12); }

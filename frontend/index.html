@@ -85,6 +85,7 @@
                 <a href="#products">Products</a>
                 <a href="#archived">Archived Products</a>
                 <a href="#sales">Sales History</a>
+                <a href="#stock-movements">Stock In/Out</a>
                 <a href="#analytics">Analytics</a>
                 <a href="#reports">Reports</a>
                 <a href="#settings">Business Settings</a>
@@ -288,6 +289,53 @@
                         </thead>
                         <tbody id="salesTable">
                             <tr><td colspan="5">Loading sales...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel table-panel" id="stock-movements">
+                <div class="panel-head">
+                    <div>
+                        <h3>Stock In / Stock Out</h3>
+                        <p>Review recorded stock movements for a selected day, month, or year.</p>
+                    </div>
+                </div>
+                <form id="movementFilter" class="filter-row">
+                    <label class="field">Filter by
+                        <select name="period">
+                            <option value="day">Day</option>
+                            <option value="month" selected>Month</option>
+                            <option value="year">Year</option>
+                        </select>
+                    </label>
+                    <label class="field" id="movementDayField">Day
+                        <input type="date" name="day" required>
+                    </label>
+                    <label class="field hidden" id="movementMonthField">Month
+                        <input type="month" name="month" required disabled>
+                    </label>
+                    <label class="field hidden" id="movementYearField">Year
+                        <input type="number" name="year" min="1000" max="9999" step="1" inputmode="numeric" required disabled>
+                    </label>
+                    <button type="submit" class="btn primary">Apply filter</button>
+                    <button type="button" class="btn" id="clearMovementFilter">Current month</button>
+                </form>
+                <div class="report-summary" id="movementSummary" aria-live="polite"></div>
+                <p id="movementLimitNote" class="movement-limit-note hidden"></p>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Date</th>
+                                <th>Product</th>
+                                <th>Movement</th>
+                                <th>Quantity</th>
+                                <th>Notes</th>
+                            </tr>
+                        </thead>
+                        <tbody id="movementTable">
+                            <tr><td colspan="5">Loading stock movements...</td></tr>
                         </tbody>
                     </table>
                 </div>

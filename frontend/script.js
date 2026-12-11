@@ -5,6 +5,7 @@
 
 let products = [];
 let sales = [];
+let inventoryMovementRequest = 0;
 let charts = {};
 let editingIndex = null;
 let sellingIndex = null;
@@ -98,6 +99,7 @@ async function loadData() {
         settings = data.settings || settings;
         applyBusinessSettings();
         renderAll();
+        loadInventoryTransactions();
         console.log("SixTechX dashboard loaded:", products.length, "products,", sales.length, "sales.");
     } catch (error) {
         console.error("Dashboard load error:", error);
@@ -265,7 +267,7 @@ function displayArchivedProducts() {
 }
 
 // --- Product Actions ---
-
+//
 async function toggleArchive(index, isArchived) {
     const product = products[index];
     if (!product) return notify("Product not found.", "error");
@@ -535,6 +537,86 @@ function displaySales() {
     });
 }
 
+function renderInventoryTransactions(data) {
+    const summary = el("movementSummary");
+    const table = el("movementTable");
+    const limitNote = el("movementLimitNote");
+    if (!summary || !table) return;
+
+    summary.replaceChildren();
+    table.replaceChildren();
+    const stockIn = Number(data.summary?.stockIn || 0);
+    const stockOut = Number(data.summary?.stockOut || 0);
+    const transactionCount = Number(data.summary?.transactionCount || 0);
+    [["Stock in (units)", stockIn.toLocaleString(settings.locale)],
+        ["Stock out (units)", stockOut.toLocaleString(settings.locale)],
+        ["Transactions", transactionCount.toLocaleString(settings.locale)]]
+        .forEach(([label, value]) => {
+            const item = document.createElement("div"); item.className = "alert-item";
+            const title = document.createElement("span"); title.textContent = label;
+            const result = document.createElement("strong"); result.textContent = value;
+            item.append(title, result);
+            summary.appendChild(item);
+        });
+
+    const transactions = data.transactions || [];
+    if (!transactions.length) {
+        const row = document.createElement("tr");
+        const cell = createCell("No stock movements found for this period.");
+        cell.colSpan = 5;
+        row.appendChild(cell);
+        table.appendChild(row);
+    } else {
+        transactions.forEach(transaction => {
+            const row = document.createElement("tr");
+            const date = new Date(transaction.date);
+            row.appendChild(createCell(Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleString(settings.locale)));
+            row.appendChild(createCell(transaction.product));
+            const movement = createCell(transaction.direction === "IN" ? "Stock in" : transaction.direction === "OUT" ? "Stock out" : "Other");
+            movement.className = transaction.direction === "IN" ? "movement-in" : transaction.direction === "OUT" ? "movement-out" : "";
+            row.appendChild(movement);
+            row.appendChild(createCell(Number(transaction.quantity).toLocaleString(settings.locale)));
+            row.appendChild(createCell(transaction.notes || "—"));
+            table.appendChild(row);
+        });
+    }
+
+    if (limitNote) {
+        limitNote.textContent = data.hasMore ? "Showing the latest 500 movements. Totals include all movements in this period." : "";
+        limitNote.classList.toggle("hidden", !data.hasMore);
+    }
+}
+
+async function loadInventoryTransactions() {
+    const form = el("movementFilter");
+    if (!form) return;
+    const period = form.elements.period.value;
+    const date = form.elements[period].value;
+    if (!date) return;
+
+    const requestId = ++inventoryMovementRequest;
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    const params = new URLSearchParams({ period, date, timeZone });
+    try {
+        const data = await api(`/api/inventory-transactions?${params}`);
+        if (requestId === inventoryMovementRequest) renderInventoryTransactions(data);
+    } catch (error) {
+        if (requestId !== inventoryMovementRequest) return;
+        if (error.status === 401) return showSignedOut("Your session ended. Sign in again.");
+        console.error("Stock movement load error:", error);
+        const table = el("movementTable");
+        if (table) {
+            table.replaceChildren();
+            const row = document.createElement("tr");
+            const cell = createCell("Unable to load stock movements. Apply the filter again to retry.");
+            cell.colSpan = 5;
+            row.appendChild(cell);
+            table.appendChild(row);
+        }
+        notify("Could not load stock movements: " + error.message, "error");
+    }
+}
+
 function displaySalesOverview(records = sales) {
     const container = el("salesOverview");
     if (!container) return;
@@ -794,6 +876,41 @@ if (clearProductSearch) clearProductSearch.addEventListener("click", () => {
     productSearchInput?.focus();
 });
 
+const movementFilter = el("movementFilter");
+if (movementFilter) {
+    const now = new Date();
+    const twoDigits = value => String(value).padStart(2, "0");
+    movementFilter.elements.day.value = `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}-${twoDigits(now.getDate())}`;
+    movementFilter.elements.month.value = `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}`;
+    movementFilter.elements.year.value = now.getFullYear();
+
+    const syncMovementFilterFields = () => {
+        const period = movementFilter.elements.period.value;
+        ["day", "month", "year"].forEach(value => {
+            const field = el(`movement${value[0].toUpperCase()}${value.slice(1)}Field`);
+            const input = movementFilter.elements[value];
+            const active = value === period;
+            field.classList.toggle("hidden", !active);
+            input.disabled = !active;
+        });
+    };
+    movementFilter.elements.period.addEventListener("change", syncMovementFilterFields);
+    movementFilter.addEventListener("submit", event => {
+        event.preventDefault();
+        loadInventoryTransactions();
+    });
+    syncMovementFilterFields();
+
+    const clearMovementFilter = el("clearMovementFilter");
+    if (clearMovementFilter) clearMovementFilter.addEventListener("click", () => {
+        const current = new Date();
+        movementFilter.elements.period.value = "month";
+        movementFilter.elements.month.value = `${current.getFullYear()}-${twoDigits(current.getMonth() + 1)}`;
+        syncMovementFilterFields();
+        loadInventoryTransactions();
+    });
+}
+
 const reportFilter = el("reportFilter");
 if (reportFilter) reportFilter.addEventListener("submit", event => {
     event.preventDefault();
@@ -847,6 +964,7 @@ if (settingsForm) settingsForm.addEventListener("submit", async event => {
         displaySalesOverview(getVisibleSales());
         renderReportSummary();
         renderCharts();
+        loadInventoryTransactions();
         notify("Business settings saved.");
     } catch (error) { notify(error.message, "error"); }
 });

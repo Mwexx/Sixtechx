@@ -1,4 +1,4 @@
-const CACHE_NAME = "sixtechx-shell-v2";
+const CACHE_NAME = "sixtechx-shell-v3";
 const APP_SHELL = ["/", "/index.html", "/style.css", "/script.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", event => {

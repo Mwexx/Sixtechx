@@ -60,6 +60,8 @@ Before the first production launch, set the Atlas URI in a local `.env`, run `np
 
 MongoDB ObjectId values are returned as strings through the existing API. Stock changes and their audit/sale records use multi-document transactions; use a replica-set or sharded MongoDB deployment (Atlas clusters support this).
 
+The dashboard's **Stock In/Out** report reads this movement history and supports daily, monthly, and yearly filters in the viewer's local time zone. It records opening stock when a product is added, restocks and stock increases as stock in, and sales, stock decreases, and remaining stock removed with a product as stock out. Imported sales are included in movement reports as stock out.
+
 ## Hosting and availability
 
 Vercel fits this architecture because its static CDN serves the frontend and its functions run the API without a permanently running Node process. However, Vercel Hobby is limited to personal, non-commercial use; a public business application needs a Vercel plan whose terms allow that use. A free database can work for a prototype, but free quotas and service limits do not provide a dependable 24/7 production commitment.

@@ -5,7 +5,7 @@
 
 let products = [];
 let sales = [];
-let inventoryMovementRequest = 0;
+const inventoryMovementRequests = { IN: 0, OUT: 0 };
 let charts = {};
 let editingIndex = null;
 let sellingIndex = null;
@@ -99,7 +99,7 @@ async function loadData() {
         settings = data.settings || settings;
         applyBusinessSettings();
         renderAll();
-        loadInventoryTransactions();
+        loadAllInventoryTransactions();
         console.log("SixTechX dashboard loaded:", products.length, "products,", sales.length, "sales.");
     } catch (error) {
         console.error("Dashboard load error:", error);
@@ -537,19 +537,19 @@ function displaySales() {
     });
 }
 
-function renderInventoryTransactions(data) {
-    const summary = el("movementSummary");
-    const table = el("movementTable");
-    const limitNote = el("movementLimitNote");
+function renderInventoryTransactions(direction, data) {
+    const prefix = direction === "IN" ? "stockIn" : "stockOut";
+    const summary = el(`${prefix}Summary`);
+    const table = el(`${prefix}Table`);
+    const limitNote = el(`${prefix}LimitNote`);
     if (!summary || !table) return;
 
     summary.replaceChildren();
     table.replaceChildren();
-    const stockIn = Number(data.summary?.stockIn || 0);
-    const stockOut = Number(data.summary?.stockOut || 0);
-    const transactionCount = Number(data.summary?.transactionCount || 0);
-    [["Stock in (units)", stockIn.toLocaleString(settings.locale)],
-        ["Stock out (units)", stockOut.toLocaleString(settings.locale)],
+    const isStockIn = direction === "IN";
+    const totalUnits = Number(data.summary?.[isStockIn ? "stockIn" : "stockOut"] || 0);
+    const transactionCount = Number(data.summary?.[isStockIn ? "stockInTransactions" : "stockOutTransactions"] || 0);
+    [[isStockIn ? "Units stocked in" : "Units stocked out", totalUnits.toLocaleString(settings.locale)],
         ["Transactions", transactionCount.toLocaleString(settings.locale)]]
         .forEach(([label, value]) => {
             const item = document.createElement("div"); item.className = "alert-item";
@@ -559,11 +559,11 @@ function renderInventoryTransactions(data) {
             summary.appendChild(item);
         });
 
-    const transactions = data.transactions || [];
+    const transactions = (data.transactions || []).filter(transaction => transaction.direction === direction);
     if (!transactions.length) {
         const row = document.createElement("tr");
-        const cell = createCell("No stock movements found for this period.");
-        cell.colSpan = 5;
+        const cell = createCell(`No stock-${isStockIn ? "in" : "out"} transactions found for this period.`);
+        cell.colSpan = 4;
         row.appendChild(cell);
         table.appendChild(row);
     } else {
@@ -572,9 +572,6 @@ function renderInventoryTransactions(data) {
             const date = new Date(transaction.date);
             row.appendChild(createCell(Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleString(settings.locale)));
             row.appendChild(createCell(transaction.product));
-            const movement = createCell(transaction.direction === "IN" ? "Stock in" : transaction.direction === "OUT" ? "Stock out" : "Other");
-            movement.className = transaction.direction === "IN" ? "movement-in" : transaction.direction === "OUT" ? "movement-out" : "";
-            row.appendChild(movement);
             row.appendChild(createCell(Number(transaction.quantity).toLocaleString(settings.locale)));
             row.appendChild(createCell(transaction.notes || "—"));
             table.appendChild(row);
@@ -587,34 +584,36 @@ function renderInventoryTransactions(data) {
     }
 }
 
-async function loadInventoryTransactions() {
-    const form = el("movementFilter");
-    if (!form) return;
+async function loadInventoryTransactions(direction, form) {
     const period = form.elements.period.value;
     const date = form.elements[period].value;
     if (!date) return;
 
-    const requestId = ++inventoryMovementRequest;
+    const requestId = ++inventoryMovementRequests[direction];
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    const params = new URLSearchParams({ period, date, timeZone });
+    const params = new URLSearchParams({ period, date, timeZone, direction });
     try {
         const data = await api(`/api/inventory-transactions?${params}`);
-        if (requestId === inventoryMovementRequest) renderInventoryTransactions(data);
+        if (requestId === inventoryMovementRequests[direction]) renderInventoryTransactions(direction, data);
     } catch (error) {
-        if (requestId !== inventoryMovementRequest) return;
+        if (requestId !== inventoryMovementRequests[direction]) return;
         if (error.status === 401) return showSignedOut("Your session ended. Sign in again.");
         console.error("Stock movement load error:", error);
-        const table = el("movementTable");
+        const table = el(`${direction === "IN" ? "stockIn" : "stockOut"}Table`);
         if (table) {
             table.replaceChildren();
             const row = document.createElement("tr");
-            const cell = createCell("Unable to load stock movements. Apply the filter again to retry.");
-            cell.colSpan = 5;
+            const cell = createCell("Unable to load transactions. Apply the filter again to retry.");
+            cell.colSpan = 4;
             row.appendChild(cell);
             table.appendChild(row);
         }
-        notify("Could not load stock movements: " + error.message, "error");
+        notify("Could not load stock transactions: " + error.message, "error");
     }
+}
+
+function loadAllInventoryTransactions() {
+    document.querySelectorAll("[data-movement-filter]").forEach(form => loadInventoryTransactions(form.dataset.direction, form));
 }
 
 function displaySalesOverview(records = sales) {
@@ -876,18 +875,16 @@ if (clearProductSearch) clearProductSearch.addEventListener("click", () => {
     productSearchInput?.focus();
 });
 
-const movementFilter = el("movementFilter");
-if (movementFilter) {
+document.querySelectorAll("[data-movement-filter]").forEach(movementFilter => {
     const now = new Date();
     const twoDigits = value => String(value).padStart(2, "0");
-    movementFilter.elements.day.value = `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}-${twoDigits(now.getDate())}`;
     movementFilter.elements.month.value = `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}`;
     movementFilter.elements.year.value = now.getFullYear();
 
     const syncMovementFilterFields = () => {
         const period = movementFilter.elements.period.value;
-        ["day", "month", "year"].forEach(value => {
-            const field = el(`movement${value[0].toUpperCase()}${value.slice(1)}Field`);
+        ["month", "year"].forEach(value => {
+            const field = movementFilter.querySelector(`[data-period-field="${value}"]`);
             const input = movementFilter.elements[value];
             const active = value === period;
             field.classList.toggle("hidden", !active);
@@ -897,19 +894,19 @@ if (movementFilter) {
     movementFilter.elements.period.addEventListener("change", syncMovementFilterFields);
     movementFilter.addEventListener("submit", event => {
         event.preventDefault();
-        loadInventoryTransactions();
+        loadInventoryTransactions(movementFilter.dataset.direction, movementFilter);
     });
     syncMovementFilterFields();
 
-    const clearMovementFilter = el("clearMovementFilter");
+    const clearMovementFilter = movementFilter.querySelector("[data-current-month]");
     if (clearMovementFilter) clearMovementFilter.addEventListener("click", () => {
         const current = new Date();
         movementFilter.elements.period.value = "month";
         movementFilter.elements.month.value = `${current.getFullYear()}-${twoDigits(current.getMonth() + 1)}`;
         syncMovementFilterFields();
-        loadInventoryTransactions();
+        loadInventoryTransactions(movementFilter.dataset.direction, movementFilter);
     });
-}
+});
 
 const reportFilter = el("reportFilter");
 if (reportFilter) reportFilter.addEventListener("submit", event => {
@@ -964,7 +961,7 @@ if (settingsForm) settingsForm.addEventListener("submit", async event => {
         displaySalesOverview(getVisibleSales());
         renderReportSummary();
         renderCharts();
-        loadInventoryTransactions();
+        loadAllInventoryTransactions();
         notify("Business settings saved.");
     } catch (error) { notify(error.message, "error"); }
 });

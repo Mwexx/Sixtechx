@@ -85,7 +85,8 @@
                 <a href="#products">Products</a>
                 <a href="#archived">Archived Products</a>
                 <a href="#sales">Sales History</a>
-                <a href="#stock-movements">Stock In/Out</a>
+                <a href="#stock-in">Stock In</a>
+                <a href="#stock-out">Stock Out</a>
                 <a href="#analytics">Analytics</a>
                 <a href="#reports">Reports</a>
                 <a href="#settings">Business Settings</a>
@@ -294,48 +295,85 @@
                 </div>
             </section>
 
-            <section class="panel table-panel" id="stock-movements">
+            <section class="panel table-panel" id="stock-in">
                 <div class="panel-head">
                     <div>
-                        <h3>Stock In / Stock Out</h3>
-                        <p>Review recorded stock movements for a selected day, month, or year.</p>
+                        <h3>Stock In Dashboard</h3>
+                        <p>Review inventory added during the selected month or year.</p>
                     </div>
                 </div>
-                <form id="movementFilter" class="filter-row">
+                <form class="filter-row" data-movement-filter data-direction="IN">
                     <label class="field">Filter by
                         <select name="period">
-                            <option value="day">Day</option>
                             <option value="month" selected>Month</option>
                             <option value="year">Year</option>
                         </select>
                     </label>
-                    <label class="field" id="movementDayField">Day
-                        <input type="date" name="day" required>
+                    <label class="field" data-period-field="month">Month
+                        <input type="month" name="month" required>
                     </label>
-                    <label class="field hidden" id="movementMonthField">Month
-                        <input type="month" name="month" required disabled>
-                    </label>
-                    <label class="field hidden" id="movementYearField">Year
+                    <label class="field hidden" data-period-field="year">Year
                         <input type="number" name="year" min="1000" max="9999" step="1" inputmode="numeric" required disabled>
                     </label>
                     <button type="submit" class="btn primary">Apply filter</button>
-                    <button type="button" class="btn" id="clearMovementFilter">Current month</button>
+                    <button type="button" class="btn" data-current-month>Current month</button>
                 </form>
-                <div class="report-summary" id="movementSummary" aria-live="polite"></div>
-                <p id="movementLimitNote" class="movement-limit-note hidden"></p>
+                <div class="report-summary" id="stockInSummary" aria-live="polite"></div>
+                <p id="stockInLimitNote" class="movement-limit-note hidden"></p>
                 <div class="table-container">
                     <table>
                         <thead>
                             <tr>
                                 <th>Date</th>
                                 <th>Product</th>
-                                <th>Movement</th>
                                 <th>Quantity</th>
                                 <th>Notes</th>
                             </tr>
                         </thead>
-                        <tbody id="movementTable">
-                            <tr><td colspan="5">Loading stock movements...</td></tr>
+                        <tbody id="stockInTable">
+                            <tr><td colspan="4">Loading stock-in transactions...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel table-panel" id="stock-out">
+                <div class="panel-head">
+                    <div>
+                        <h3>Stock Out Dashboard</h3>
+                        <p>Review inventory removed during the selected month or year.</p>
+                    </div>
+                </div>
+                <form class="filter-row" data-movement-filter data-direction="OUT">
+                    <label class="field">Filter by
+                        <select name="period">
+                            <option value="month" selected>Month</option>
+                            <option value="year">Year</option>
+                        </select>
+                    </label>
+                    <label class="field" data-period-field="month">Month
+                        <input type="month" name="month" required>
+                    </label>
+                    <label class="field hidden" data-period-field="year">Year
+                        <input type="number" name="year" min="1000" max="9999" step="1" inputmode="numeric" required disabled>
+                    </label>
+                    <button type="submit" class="btn primary">Apply filter</button>
+                    <button type="button" class="btn" data-current-month>Current month</button>
+                </form>
+                <div class="report-summary" id="stockOutSummary" aria-live="polite"></div>
+                <p id="stockOutLimitNote" class="movement-limit-note hidden"></p>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Date</th>
+                                <th>Product</th>
+                                <th>Quantity</th>
+                                <th>Notes</th>
+                            </tr>
+                        </thead>
+                        <tbody id="stockOutTable">
+                            <tr><td colspan="4">Loading stock-out transactions...</td></tr>
                         </tbody>
                     </table>
                 </div>

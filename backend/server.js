@@ -687,6 +687,8 @@ function inventoryTransactionRange(requestUrl) {
 
 async function getInventoryTransactions(userId, requestUrl) {
     const { start, end } = inventoryTransactionRange(requestUrl);
+    const requestedDirection = requestUrl.searchParams.get("direction");
+    const direction = ["IN", "OUT"].includes(requestedDirection) ? requestedDirection : null;
     const dateRange = { $gte: start, $lt: end };
     const movementCollection = db.database.collection("inventoryTransactions");
     const salesCollection = db.database.collection("sales");
@@ -707,11 +709,14 @@ async function getInventoryTransactions(userId, requestUrl) {
                     }]
                 }
             } },
+            ...(direction ? [{ $match: { movementDirection: direction } }] : []),
             { $facet: {
                 summary: [{ $group: {
                     _id: null,
                     stockIn: { $sum: { $cond: [{ $eq: ["$movementDirection", "IN"] }, "$quantity", 0] } },
                     stockOut: { $sum: { $cond: [{ $eq: ["$movementDirection", "OUT"] }, "$quantity", 0] } },
+                    stockInTransactions: { $sum: { $cond: [{ $eq: ["$movementDirection", "IN"] }, 1, 0] } },
+                    stockOutTransactions: { $sum: { $cond: [{ $eq: ["$movementDirection", "OUT"] }, 1, 0] } },
                     transactionCount: { $sum: 1 }
                 } }],
                 transactions: [
@@ -730,12 +735,13 @@ async function getInventoryTransactions(userId, requestUrl) {
                 ]
             } }
         ]).toArray(),
-        salesCollection.aggregate([
+        direction === "IN" ? Promise.resolve([]) : salesCollection.aggregate([
             { $match: { userId, imported: true, saleDate: dateRange } },
             { $facet: {
                 summary: [{ $group: {
                     _id: null,
                     stockOut: { $sum: "$quantitySold" },
+                    stockOutTransactions: { $sum: 1 },
                     transactionCount: { $sum: 1 }
                 } }],
                 transactions: [
@@ -782,6 +788,8 @@ async function getInventoryTransactions(userId, requestUrl) {
         summary: {
             stockIn: Number(movementSummary.stockIn || 0),
             stockOut: Number(movementSummary.stockOut || 0) + Number(importedSummary.stockOut || 0),
+            stockInTransactions: Number(movementSummary.stockInTransactions || 0),
+            stockOutTransactions: Number(movementSummary.stockOutTransactions || 0) + Number(importedSummary.stockOutTransactions || 0),
             transactionCount: Number(movementSummary.transactionCount || 0) + Number(importedSummary.transactionCount || 0)
         },
         hasMore,
